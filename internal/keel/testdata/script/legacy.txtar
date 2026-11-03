@@ -10,6 +10,8 @@ grep '^F-old-thing.md$' docs/tasks/legacy.txt
 ! grep fix-add docs/tasks/legacy.txt
 exists docs/tasks/TEMPLATE.md
 exists .githooks/pre-commit
+exists .githooks/pre-merge-commit
+exists docs/KEEL.md
 exec git config core.hooksPath
 stdout .githooks
 exec keel lint

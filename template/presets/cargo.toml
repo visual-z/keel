@@ -65,6 +65,9 @@ timeout_s = 3600
 [tests]
 paths = ["tests/**", "**/tests/**", "benches/**"]
 inline_paths = ["src/**", "**/src/**"]   # Rust unit tests and debug_assert live in src
+# Skips and early exits count only inside `#[cfg(test)]` items: process::exit in main.rs is product
+# code. Assertions count in the whole file: a debug_assert is an invariant check too.
+inline_marker = '#\[cfg\(test\)\]'
 assert_patterns = ['\b(debug_)?assert(_eq|_ne|_matches)?!', '\bprop_assert(_eq|_ne)?!']
 skip_patterns = ['#\[ignore']
 suspicious_patterns = ['std::process::exit', '\bprocess::exit\(']

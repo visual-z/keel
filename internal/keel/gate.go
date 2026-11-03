@@ -16,6 +16,68 @@ type gateOpts struct {
 	keepGoing bool
 	only      []string
 	tier      string
+	staged    bool
+}
+
+// preflight: keel's own checks are fast and need no build, so they run
+// before the project's steps however keel.toml orders them. A malformed card
+// fails in a second, not after the test suite. The receipt keeps the
+// configured order.
+var preflightCmds = []string{"lint", "freeze-check", "check-docs", "check-boundaries", "assert-guard"}
+
+func isPreflight(step GateStep) bool {
+	return len(step.Cmd) > 1 && filepath.Base(step.Cmd[0]) == "keel" && contains(preflightCmds, step.Cmd[1])
+}
+
+// runOrder: the indexes of the steps in the order they run.
+func runOrder(steps []GateStep) []int {
+	var first, rest []int
+	for i, s := range steps {
+		if isPreflight(s) {
+			first = append(first, i)
+		} else {
+			rest = append(rest, i)
+		}
+	}
+	return append(first, rest...)
+}
+
+// linkAll: a worktree that runs the whole gate needs every profile's linked
+// dependencies, not only the default runner's. Links are relative to the
+// repository root (`link = ["web/node_modules"]`).
+func linkAll(cfg *Config) RedConfig {
+	red := cfg.Red
+	links := append([]string{}, red.Link...)
+	for _, p := range cfg.Red.Profile {
+		for _, l := range p.Link {
+			if !contains(links, l) {
+				links = append(links, l)
+			}
+		}
+	}
+	red.Link = links
+	return red
+}
+
+// stagedWorktree checks out exactly what is staged, as a throwaway commit
+// on HEAD, so the gate tests the commit about to be made and nothing else
+// in the working tree: another session's uncommitted files neither help the
+// tests pass nor make the receipt stale. Nothing in the working tree or the
+// index is stashed or touched.
+func stagedWorktree(root string, cfg *Config) (*Worktree, error) {
+	tree, msg, ok := GitIn(root, "", nil, "write-tree")
+	if !ok {
+		return nil, failf("cannot write the index as a tree (unresolved conflicts?): %s", msg)
+	}
+	args := []string{"commit-tree", tree, "-m", "keel: staged tree under test"}
+	if head, ok := ResolveCommit(root, "HEAD"); ok {
+		args = append(args, "-p", head)
+	}
+	sha, msg, ok := GitIn(root, "", nil, args...)
+	if !ok {
+		return nil, failf("commit-tree failed: %s", msg)
+	}
+	return NewWorktree(root, sha, linkAll(cfg))
 }
 
 // Gate runs every configured step, reads each exit code directly, parses
@@ -54,18 +116,34 @@ func Gate(root string, cfg *Config, o gateOpts, w io.Writer) error {
 			return failf("%s asks for the `%s` tier; run `keel gate --tier %s --record %s`", card.Rel, missing[0], missing[0], o.record)
 		}
 	}
-	tested, err := BoundTree(root, cfg, false)
+	tested, err := BoundTree(root, cfg, o.staged)
 	if err != nil {
 		return err
+	}
+	tree := root
+	if o.staged {
+		wt, err := stagedWorktree(root, cfg)
+		if err != nil {
+			return err
+		}
+		defer wt.Close()
+		tree = wt.Path
+		fmt.Fprintf(w, "gate  testing the staged tree %s in %s\n", tested[:12], wt.Path)
+	}
+	recording := ""
+	if card != nil {
+		recording = card.Rel
 	}
 	logs := filepath.Join(root, ".keel", "logs")
 	if err := os.MkdirAll(logs, 0o755); err != nil {
 		return err
 	}
 	stamp := time.Now().Format("20060102-150405")
-	var results, notes []string
+	var notes []string
+	results := make([]string, len(cfg.Gate.Step))
 	ok := true
-	for _, step := range cfg.Gate.Step {
+	for _, i := range runOrder(cfg.Gate.Step) {
+		step := cfg.Gate.Step[i]
 		if step.Tier != "" && step.Tier != o.tier {
 			continue
 		}
@@ -78,7 +156,7 @@ func Gate(root string, cfg *Config, o gateOpts, w io.Writer) error {
 		fmt.Fprintf(w, "gate  %-12s %s\n", step.Name, strings.Join(step.Cmd, " "))
 		start := time.Now()
 		logPath := filepath.Join(logs, stamp+"-"+step.Name+".log")
-		code, extra, failed, err := runStep(root, cfg, root, step, logPath)
+		code, extra, failed, err := runStep(root, cfg, tree, step, logPath, recording)
 		if err != nil {
 			return err
 		}
@@ -86,7 +164,7 @@ func Gate(root string, cfg *Config, o gateOpts, w io.Writer) error {
 			fmt.Fprintf(w, "      failed: %s\n", strings.Join(failed, "; "))
 		}
 		if code != 0 && step.Retries > 0 && len(failed) > 0 && len(failed) <= step.MaxFlaky {
-			flaky, err := retryFailed(root, cfg, step, failed, w)
+			flaky, err := retryFailed(root, cfg, tree, step, failed, w)
 			if err != nil {
 				return err
 			}
@@ -105,7 +183,7 @@ func Gate(root string, cfg *Config, o gateOpts, w io.Writer) error {
 			if err != nil {
 				return err
 			}
-			base, _, _, err := runStep(root, cfg, wt.Path, step, logPath+".base")
+			base, _, _, err := runStep(root, cfg, wt.Path, step, logPath+".base", recording)
 			wt.Close()
 			if err != nil {
 				return err
@@ -117,7 +195,7 @@ func Gate(root string, cfg *Config, o gateOpts, w io.Writer) error {
 				code = 0
 			}
 		}
-		results = append(results, result)
+		results[i] = result
 		fmt.Fprintf(w, "      exit %d %s %.1fs  log: %s\n", code, extra, time.Since(start).Seconds(), rel(root, logPath))
 		if code != 0 {
 			ok = false
@@ -126,6 +204,13 @@ func Gate(root string, cfg *Config, o gateOpts, w io.Writer) error {
 			}
 		}
 	}
+	var ran []string
+	for _, r := range results {
+		if r != "" {
+			ran = append(ran, r)
+		}
+	}
+	results = ran
 	if card != nil && (ok || o.keepGoing) {
 		// The card's whole work, not only what is uncommitted: from its anchor.
 		var buf bytes.Buffer
@@ -133,7 +218,7 @@ func Gate(root string, cfg *Config, o gateOpts, w io.Writer) error {
 		if anchor != "" {
 			guardCard = o.record
 		}
-		gerr := AssertGuard(root, cfg, "", guardCard, &buf)
+		gerr := assertGuard(root, cfg, "", guardCard, o.staged, &buf)
 		fmt.Fprintf(w, "gate  %-12s %s\n", "guard", strings.TrimSpace(buf.String()))
 		code := 0
 		if gerr != nil {
@@ -159,7 +244,7 @@ func Gate(root string, cfg *Config, o gateOpts, w io.Writer) error {
 		return failf("gate failed")
 	}
 	if o.record != "" {
-		after, err := BoundTree(root, cfg, false)
+		after, err := BoundTree(root, cfg, o.staged)
 		if err != nil {
 			return err
 		}
@@ -199,7 +284,10 @@ func cardTiers(card *Card) []string {
 
 // runStep runs one gate step in tree and returns its effective exit code,
 // the count annotation and the failed test names.
-func runStep(root string, cfg *Config, tree string, step GateStep, logPath string) (int, string, []string, error) {
+//
+// keel itself, run as a step, learns from the environment that it is inside
+// a gate over tree, and which card is being recorded (see envGate).
+func runStep(root string, cfg *Config, tree string, step GateStep, logPath, recording string) (int, string, []string, error) {
 	junitDir, _ := os.MkdirTemp("", "keel-junit-")
 	defer os.RemoveAll(junitDir)
 	junit := filepath.Join(junitDir, "report.xml")
@@ -208,7 +296,8 @@ func runStep(root string, cfg *Config, tree string, step GateStep, logPath strin
 		cmd[i] = strings.ReplaceAll(a, "{junit}", junit)
 	}
 	isolated := filepath.Clean(tree) != filepath.Clean(root)
-	res, err := Run(filepath.Join(tree, orStr(step.Cwd, ".")), TestEnv(root, cfg.Red, isolated, junit),
+	env := append(TestEnv(root, cfg.Red, isolated, junit), envGate+"="+tree, envRecording+"="+recording)
+	res, err := Run(filepath.Join(tree, orStr(step.Cwd, ".")), env,
 		time.Duration(step.TimeoutS)*time.Second, "", cmd[0], cmd[1:]...)
 	code := res.Code
 	switch {
@@ -254,7 +343,7 @@ func runStep(root string, cfg *Config, tree string, step GateStep, logPath strin
 // retryFailed re-runs each failed test alone, step.Retries times, with the
 // step's [red] profile. A test is a flake only if every lone run passes; one
 // that fails alone too is a real failure. Returns the flakes.
-func retryFailed(root string, cfg *Config, step GateStep, names []string, w io.Writer) ([]string, error) {
+func retryFailed(root string, cfg *Config, tree string, step GateStep, names []string, w io.Writer) ([]string, error) {
 	red, err := cfg.RedFor(step.Profile)
 	if err != nil {
 		return nil, err
@@ -264,7 +353,7 @@ func retryFailed(root string, cfg *Config, step GateStep, names []string, w io.W
 		filter := retryFilter(red, name)
 		green := 0
 		for n := 0; n < step.Retries; n++ {
-			out, err := RunFilter(root, red, root, filter)
+			out, err := RunFilter(root, red, tree, filter)
 			if err != nil {
 				return nil, err
 			}

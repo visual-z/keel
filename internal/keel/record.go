@@ -1,6 +1,7 @@
 package keel
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -127,24 +128,135 @@ func findRecord(root, receipt string) (tree string, ok bool) {
 	return "", false
 }
 
-// closingProblems judges the cards that become done now: done in the
-// working tree (or the index, in the hook) but not done at HEAD.
-func closingProblems(root string, cfg *Config, card *Card, staged bool) []string {
-	if card.Meta["status"] != "done" {
-		return nil
+// Finished is a card whose machine evidence is complete: done, or waiting
+// only for the author's hand checks.
+func finished(status string) bool { return status == "awaiting-author" || status == "done" }
+
+// envGate names the tree a running gate is testing. lint inside the gate
+// does not judge closings: they are judged on the commit that makes them,
+// and the card being recorded cannot carry the receipt the gate is about to
+// write. envRecording lists the cards being recorded (comma-separated).
+const (
+	envGate      = "KEEL_GATE"
+	envRecording = "KEEL_GATE_RECORD"
+)
+
+// inGate: this keel runs as a step of a gate over the tree at root.
+func inGate(root string) bool {
+	g := os.Getenv(envGate)
+	return g != "" && samePath(g, root)
+}
+
+func recordingNow(root string, card *Card) bool {
+	if !inGate(root) {
+		return false
 	}
-	if old, ok := gitShow(root, "HEAD", card.Rel); ok && ParseCard(old, card.Rel).Meta["status"] == "done" {
-		return nil
+	for _, r := range strings.Split(os.Getenv(envRecording), ",") {
+		if r != "" && filepath.ToSlash(r) == card.Rel {
+			return true
+		}
 	}
+	return false
+}
+
+// nextParents are the parents of the commit about to be made: HEAD, and
+// during a merge every commit being merged. A conflicted merge finished with
+// `git commit` has MERGE_HEAD; in the pre-merge-commit hook of a clean merge
+// git has not written it yet and names the merged commits in GITHEAD_<sha>.
+func nextParents(root string) []string {
+	var out []string
+	if h, ok := ResolveCommit(root, "HEAD"); ok {
+		out = append(out, h)
+	}
+	for _, kv := range os.Environ() {
+		k, _, _ := strings.Cut(kv, "=")
+		if sha, ok := strings.CutPrefix(k, "GITHEAD_"); ok && hexRev.MatchString(sha) {
+			if full, ok := ResolveCommit(root, sha); ok && !contains(out, full) {
+				out = append(out, full)
+			}
+		}
+	}
+	if p, ok := Git(root, "rev-parse", "--git-path", "MERGE_HEAD"); ok {
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(root, p)
+		}
+		for _, l := range lines(readFile(p)) {
+			if sha, ok := ResolveCommit(root, strings.TrimSpace(l)); ok && !contains(out, sha) {
+				out = append(out, sha)
+			}
+		}
+	}
+	return out
+}
+
+func firstFive(files []string) string {
+	if len(files) > 5 {
+		return strings.Join(files[:5], ", ") + " …"
+	}
+	return strings.Join(files, ", ")
+}
+
+func lastOK(card *Card) *Receipt {
 	var last *Receipt
 	for i := range card.Gates {
 		if card.Gates[i].Verdict == "ok" {
 			last = &card.Gates[i]
 		}
 	}
-	if last == nil {
-		return nil // LintCard reports the missing receipt
+	return last
+}
+
+// sameEvidence: the claims and the latest passing receipt are unchanged, so
+// what was judged when the card first finished still holds.
+func sameEvidence(a, b *Card) bool {
+	ra, rb := lastOK(a), lastOK(b)
+	if (ra == nil) != (rb == nil) || (ra != nil && ra.Rev+ra.Results != rb.Rev+rb.Results) {
+		return false
 	}
+	return strings.Join(claimKeys(a), "\n") == strings.Join(claimKeys(b), "\n")
+}
+
+// closingProblems judges a card on the commit where it finishes: it becomes
+// awaiting-author or done here, and in no parent of this commit (HEAD, or a
+// MERGE_HEAD) was it done, or awaiting-author with the same evidence. Each
+// claim is judged once, where it is made: a card closed on a branch is not
+// re-judged when the branch is merged, and a card already finished in
+// history is not re-judged by later commits.
+//
+// Judged then: a passing receipt that covers the gate, backed by a record
+// whose tree is the tree being finished, and every RED claim and fault
+// verified by `verify-red` (a claim nobody re-ran does not count).
+func closingProblems(root string, cfg *Config, card *Card, staged bool) []string {
+	if !finished(card.Meta["status"]) || inGate(root) {
+		return nil
+	}
+	for _, p := range nextParents(root) {
+		old, ok := gitShow(root, p, card.Rel)
+		if !ok {
+			continue
+		}
+		prev := ParseCard(old, card.Rel)
+		if s := prev.Meta["status"]; s == "done" || (s == "awaiting-author" && sameEvidence(prev, card)) {
+			return nil
+		}
+	}
+	probs := unverifiedClaims(root, card)
+	last := lastOK(card)
+	switch {
+	case last == nil && card.Meta["status"] == "done":
+		return probs // LintCard reports the missing receipt
+	case last == nil:
+		return append(probs, "an awaiting-author card needs a `GATE: <rev> ok …` receipt (keel gate --record "+card.Rel+"): only the author's hand checks may be left")
+	case card.Meta["status"] != "done" && !ReceiptCovers(last.Results, cfg.ReceiptRuleFor(card)):
+		// (a done card's coverage is LintCard's, for every done card)
+		return append(probs, "the latest GATE receipt does not show every gate step exiting 0; re-run `keel gate --record "+card.Rel+"`")
+	}
+	return append(probs, receiptProblems(root, cfg, card, last, staged)...)
+}
+
+// receiptProblems: the receipt has a record, and the record's tree is the
+// tree being finished.
+func receiptProblems(root string, cfg *Config, card *Card, last *Receipt, staged bool) []string {
 	line := "GATE: " + last.Rev + " ok" + last.Results
 	if !receiptTree.MatchString(last.Results) {
 		return []string{"the GATE receipt is not bound to a tested tree (hand-written, or from keel < 1.1); re-run `keel gate --record " + card.Rel + "`"}
@@ -162,25 +274,123 @@ func closingProblems(root string, cfg *Config, card *Card, staged bool) []string
 		// not part of what is closed now (build output, a scratch file) is
 		// not a change to the tested code; everything else is.
 		out, _ := Git(root, "-c", "core.quotePath=false", "diff", "--name-status", "--no-renames", tree, now)
-		var files []string
+		var changed, leftOut []string
 		for _, l := range lines(out) {
 			f := strings.SplitN(l, "\t", 2)
 			if len(f) != 2 {
 				continue
 			}
-			if _, tracked := Git(root, "cat-file", "-e", "HEAD:"+f[1]); f[0] == "D" && !tracked {
+			_, tracked := Git(root, "cat-file", "-e", "HEAD:"+f[1])
+			if f[0] == "D" && !tracked {
 				continue
 			}
-			files = append(files, f[1])
+			// In the hook: the gate tested a change this commit does not
+			// carry (the path is committed as it is at HEAD). Typically
+			// another session's uncommitted work in a shared worktree.
+			if _, same := Git(root, "diff", "--cached", "--quiet", "HEAD", "--", f[1]); staged && same {
+				leftOut = append(leftOut, f[1])
+				continue
+			}
+			changed = append(changed, f[1])
 		}
-		if len(files) == 0 {
-			return nil
+		var probs []string
+		if len(changed) > 0 {
+			probs = append(probs, fmt.Sprintf("the GATE receipt is stale: %s changed after the gate ran; re-run `keel gate --record %s`", firstFive(changed), card.Rel))
 		}
-		more := ""
-		if len(files) > 5 {
-			files, more = files[:5], " …"
+		if len(leftOut) > 0 {
+			probs = append(probs, fmt.Sprintf("the GATE receipt covers a tree this commit is not: the gate also tested uncommitted changes to %s, which this commit leaves out; stage the commit, then `keel gate --staged --record %s` tests exactly what is staged", firstFive(leftOut), card.Rel))
 		}
-		return []string{fmt.Sprintf("the GATE receipt is stale: %s changed after the gate ran; re-run `keel gate --record %s`", strings.Join(files, ", ")+more, card.Rel)}
+		return probs
 	}
 	return nil
+}
+
+// Verification records: a RED line or a fault patch is a claim anyone can
+// type. `verify-red` re-derives it, and only a card that verified in full
+// writes a record under refs/keel/verified/ listing each claim it proved. A
+// card finishes only when every claim it makes has such a record, so a RED
+// that names a test the commit does not have, or a fault nobody applied,
+// cannot reach awaiting-author or done.
+const verifiedRefPrefix = "refs/keel/verified/"
+
+// claimKeys identify each claim by what was proved: the resolved commit (or
+// the patch's hash), the profile and the filter.
+func claimKeys(card *Card) []string {
+	return claimKeysIn("", card)
+}
+
+func claimKeysIn(root string, card *Card) []string {
+	var out []string
+	for _, c := range card.Reds {
+		rev := c.Revision
+		if root != "" {
+			if sha, ok := ResolveCommit(root, c.Revision); ok {
+				rev = sha
+			}
+		}
+		out = append(out, fmt.Sprintf("RED %s %s %s", orStr(c.Profile, "-"), rev, c.Filter))
+	}
+	for _, inj := range card.Injects {
+		sum := sha256.Sum256([]byte(inj.Patch))
+		out = append(out, fmt.Sprintf("INJECT %s %x %s", orStr(inj.Profile, "-"), sum[:8], inj.Filter))
+	}
+	return out
+}
+
+// WriteVerification records the claims a card has just verified.
+func WriteVerification(root string, card *Card) error {
+	keys := claimKeysIn(root, card)
+	if len(keys) == 0 {
+		return nil
+	}
+	msg := "keel verify-red record\n\ncard: " + card.Rel + "\n" + strings.Join(keys, "\n") + "\n"
+	empty, out, ok := GitIn(root, "", nil, "hash-object", "-t", "tree", "-w", "--stdin")
+	if !ok {
+		return failf("cannot write the verification record: %s", out)
+	}
+	sha, out, ok := GitIn(root, "", nil, "commit-tree", empty, "-m", msg)
+	if !ok {
+		return failf("cannot write the verification record: %s", out)
+	}
+	// Named by its own id, so writing the same record twice is a no-op.
+	if _, out, ok := GitIn(root, "", nil, "update-ref", verifiedRefPrefix+sha, sha); !ok {
+		return failf("cannot retain the verification record: %s", out)
+	}
+	return nil
+}
+
+// verifiedClaims: every claim key any verification record holds.
+func verifiedClaims(root string) map[string]bool {
+	out, _ := Git(root, "for-each-ref", "--format=%(contents)", verifiedRefPrefix)
+	set := map[string]bool{}
+	for _, l := range lines(out) {
+		if strings.HasPrefix(l, "RED ") || strings.HasPrefix(l, "INJECT ") {
+			set[strings.TrimSpace(l)] = true
+		}
+	}
+	return set
+}
+
+func unverifiedClaims(root string, card *Card) []string {
+	keys := claimKeysIn(root, card)
+	if len(keys) == 0 {
+		return nil
+	}
+	done := verifiedClaims(root)
+	var missing []string
+	for i, k := range keys {
+		if done[k] {
+			continue
+		}
+		if i < len(card.Reds) {
+			missing = append(missing, fmt.Sprintf("line %d (RED %s)", card.Reds[i].Line, card.Reds[i].Filter))
+		} else {
+			inj := card.Injects[i-len(card.Reds)]
+			missing = append(missing, fmt.Sprintf("line %d (keel-inject %s)", inj.Line, inj.Filter))
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	return []string{fmt.Sprintf("claims never verified: %s; run `keel verify-red %s` (a claim only counts once keel has re-run it)", strings.Join(missing, ", "), card.Rel)}
 }

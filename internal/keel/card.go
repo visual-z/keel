@@ -100,7 +100,10 @@ var (
 	injectOpen  = regexp.MustCompile("^```diff\\s+keel-inject(?:\\(([\\w-]+)\\))?\\s+(\\S.*?)\\s*$")
 	weakenLine  = regexp.MustCompile(`^WEAKEN-OK:\s+(\S+)\s+.*作者确认\s*` + datePat)
 	headingLine = regexp.MustCompile(`^## (.+?)\s*$`)
-	claimSuffix = regexp.MustCompile(`\s+#\s*D\d+(?:\s*,\s*D\d+)*\s*$`)
+	claimSuffix = regexp.MustCompile(`\s+#\s*D\d+(?:\s*[,，、]?\s*D\d+)*\s*$`)
+	// claimTail: what starts like a `# D<n>` note. One the suffix does not
+	// parse would silently become part of the test filter.
+	claimTail   = regexp.MustCompile(`\s#\s*D\d+\b`)
 	dRef        = regexp.MustCompile(`\bD(\d+)\b`)
 	metaLine    = regexp.MustCompile(`^([A-Za-z_][\w-]*)\s*:\s*(.*)$`)
 	metaComment = regexp.MustCompile(`\s+#.*$`)
@@ -223,6 +226,10 @@ func ParseCard(text, rel string) *Card {
 				continue
 			}
 			filter := strings.TrimSpace(claimSuffix.ReplaceAllString(m[3], ""))
+			if claimTail.MatchString(" " + filter) {
+				c.Errors = append(c.Errors, fmt.Sprintf("line %d: invalid RED declaration; the `# D<n>` note must end the line and list only criteria (`# D1, D2` or `# D1 D2`), or it becomes part of the filter", n))
+				continue
+			}
 			if filter == "" {
 				c.Errors = append(c.Errors, fmt.Sprintf("line %d: invalid RED declaration; the filter is empty", n))
 				continue
@@ -276,6 +283,9 @@ var resultRe = regexp.MustCompile(`(?:^|\s)([\w.-]+)=(\d+)(\(base\))?`)
 type ReceiptRule struct {
 	Steps    []string
 	External map[string]bool
+	// Pending: a `gate --record` of this card is running now (lint as one of
+	// its steps), so the receipt it is about to write is not missing.
+	Pending bool
 }
 
 // ReceiptRuleFor: the steps without a tier plus those of the card's tiers.
@@ -335,11 +345,11 @@ func LintCard(c *Card, rule ReceiptRule) []string {
 	if contains(CardTypes, typ) {
 		re, ok := nameRe[typ]
 		if !ok {
-			re = regexp.MustCompile(`^` + typ + `-[a-z0-9]+(?:-[a-z0-9]+)*\.md$`)
+			re = regexp.MustCompile(`^` + typ + `-[a-z0-9]+(?:[.-][a-z0-9]+)*\.md$`)
 			nameRe[typ] = re
 		}
 		if !re.MatchString(filepath.Base(c.Rel)) {
-			probs = append(probs, fmt.Sprintf("file name must be `%s-<kebab-slug>.md`", typ))
+			probs = append(probs, fmt.Sprintf("file name must be `%s-<kebab-slug>.md` (lowercase; dots allowed for versions, e.g. release-1.2.0)", typ))
 		}
 	}
 	if status == "blocked" && m["reason"] == "" {
@@ -400,7 +410,7 @@ func LintCard(c *Card, rule ReceiptRule) []string {
 	if finished && behaviour && len(c.Reds) == 0 && len(c.Injects) == 0 {
 		probs = append(probs, fmt.Sprintf("a finished `%s` card needs a `RED: <commit> <filter>` line or a keel-inject block", typ))
 	}
-	if status == "done" {
+	if status == "done" && !rule.Pending {
 		var oks []string
 		for _, g := range c.Gates {
 			if g.Verdict == "ok" {
@@ -421,6 +431,8 @@ func LintCard(c *Card, rule ReceiptRule) []string {
 				probs = append(probs, fmt.Sprintf("the GATE receipt does not show every gate step exiting 0 (%s); a partial gate is not a completion receipt", strings.Join(requiredSteps, ", ")))
 			}
 		}
+	}
+	if status == "done" {
 		for _, id := range ids {
 			for _, ch := range c.Items[id].Checks {
 				if ch.Kind == "author" && ch.Confirmed == "" {

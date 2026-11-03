@@ -141,7 +141,9 @@ func Adopt(root, stack string, w io.Writer) error {
 	}
 	tasks := filepath.ToSlash(cfg.Paths.Tasks)
 	if err := writeTemplate(root, filepath.Base(root), func(p string) bool {
-		return strings.HasPrefix(p, ".githooks/") || p == "docs/tasks/TEMPLATE.md" || p == "docs/tasks/TEMPLATE-LIGHT.md"
+		// docs/KEEL.md: the manual of the release this repository pins; agents
+		// otherwise reverse-engineer the card format from the binary.
+		return strings.HasPrefix(p, ".githooks/") || p == "docs/tasks/TEMPLATE.md" || p == "docs/tasks/TEMPLATE-LIGHT.md" || p == "docs/KEEL.md"
 	}, w); err != nil {
 		return err
 	}
@@ -187,14 +189,14 @@ func Adopt(root, stack string, w io.Writer) error {
 	return nil
 }
 
-var slugRe = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
+var slugRe = regexp.MustCompile(`^[a-z0-9]+(?:[.-][a-z0-9]+)*$`)
 
 func NewCard(root string, cfg *Config, typ, slug string, light bool, w io.Writer) error {
 	if !contains(CardTypes, typ) {
 		return failf("type must be one of %s", strings.Join(CardTypes, ", "))
 	}
 	if !slugRe.MatchString(slug) {
-		return failf("slug must be lowercase kebab-case")
+		return failf("slug must be lowercase kebab-case (dots allowed for versions, e.g. 1.2.0)")
 	}
 	tasks := filepath.Join(root, cfg.Paths.Tasks)
 	name := "TEMPLATE.md"

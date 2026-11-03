@@ -16,7 +16,7 @@ version = "1.1.0"
 - `KEEL_TOOLCHAIN=local`：只用本机已安装的版本，不下载；版本不符时直接拒绝运行。
 - `KEEL_HOME`：改变版本的存放目录。
 
-装一个入口（任选一种）（任选一种）：
+装一个入口（任选一种）：
 
 ```bash
 mise install                                             # 推荐：mise.toml 里已写好 "github:visual-z/keel"
@@ -36,16 +36,16 @@ go install github.com/visual-z/keel/cmd/keel@v1.1.0      # 有 Go 工具链时
 | `status [--all]` | 按状态列出卡 | — |
 | `lint [卡…]` | 卡的结构：front matter、必需的节、每条 `D<n>` 都绑定了检查、状态与证据一致 | 卡的格式不合格，或者声称完成但缺少证据 |
 | `freeze-check [卡…]` | 拿当前完成定义和开卡提交（冻结点）比较；存量清单只减不增 | 完成定义被悄悄改动或删除 |
-| `verify-red <卡> [--at REV] [--repeat N] [--no-green]` | 在临时 worktree 里重跑每条 `RED:` 和每个 `keel-inject`，必须红；再在工作树里重跑，必须绿 | 测试不在测它声称的东西 |
+| `verify-red <卡> [--at REV] [--repeat N] [--no-green]` | 在临时 worktree 里重跑每条 `RED:` 和每个 `keel-inject`，必须红；再在工作树里重跑，必须绿。全部通过才在 `refs/keel/verified/` 下留一条验证记录 | 测试不在测它声称的东西 |
 | `audit-red [--retain] [--json]` | 所有卡（含存量卡）的 RED commit 都还在，并已钉在保留 ref 下；`--retain` 先校验全部再一次性钉住 | 证据丢了，或声明格式错 |
 | `snapshot <路径…>` | 把 HEAD 加上指定文件提交成一个私有快照，不动 index 和分支；输出 sha，供 `RED:` 使用 | — |
 | `assert-guard [--base B \| --card 卡]` | 在 diff 里查删掉的断言、新增的 skip/only、测试里的早退出和 `__eq__` 覆盖、被删的测试文件。默认从与 `guard.base` 的合并基点比起；`--card` 从卡的锚点比起（见「锚点」） | 测试被弱化了 |
-| `gate [--record 卡] [--tier T] [--keep-going] [--only a,b]` | 依次跑 `[[gate.step]]`，直接读退出码，解析测试计数，列出失败的测试名，输出一行回执。`--record` 另外从卡的锚点跑 assert-guard（回执里的 `guard`），只记录通过的 gate，并留下记录（见「回执与日志」）；`--only` 的结果不能 `--record` | 起点或终点不是绿的 |
+| `gate [--record 卡] [--staged] [--tier T] [--keep-going] [--only a,b]` | 依次跑 `[[gate.step]]`（keel 自己的快速检查 lint、freeze-check、check-docs、check-boundaries、assert-guard 先跑，回执仍按配置顺序），直接读退出码，解析测试计数，列出失败的测试名，输出一行回执。`--record` 另外从卡的锚点跑 assert-guard（回执里的 `guard`），只记录通过的 gate，并留下记录（见「回执与日志」）；`--staged` 在临时 worktree 里测**恰好是已暂存的那棵树**；`--only` 的结果不能 `--record` | 起点或终点不是绿的 |
 | `replay [卡…] [--since REV] [--strict]` | 把每个 `keel-inject` 故障重新打到 HEAD 上，测试必须仍然红。发版前用 `--since <上个 tag>` | 测试已经抓不住它声称能抓的故障 |
 | `check-docs` | AGENTS 行数上限、PLAYBOOK 规则数上限、坏链接与绝对路径链接、地图里的过期路径、决策编号、注册表指向的位置、PROGRESS 顺序、词表禁词 | 文档和代码脱节了 |
 | `check-boundaries` | `[[boundary.rule]]` 定义的正则级架构边界 | 越界依赖或禁用调用 |
 | `mutate [--base B]` | 跑配置好的、只针对 diff 的变异测试工具 | 存活的变异体，就是测试分辨不出的改动 |
-| `hook pre-commit` / `hook commit-msg <文件>` | git hooks：快速检查（lint、冻结、文档、边界、弱化测试）全部跑完再汇总；提交信息须为 Conventional Commits | — |
+| `hook pre-commit` / `hook commit-msg <文件>` | git hooks：快速检查（lint、冻结、文档、边界、弱化测试）全部跑完再汇总，判定的是要提交的 index；提交信息须为 Conventional Commits。`.githooks/pre-merge-commit` 让没有冲突的合并也跑同样的检查 | — |
 
 退出码：0 通过，1 检查失败（输出 `FAIL  <原因>`），2 用法错误。
 
@@ -89,11 +89,14 @@ GATE: 9f8e7d6c5b4a+dirty ok build=0 test=0[812p/0f] … (2026-01-02)
 - **必需的节。** 完整卡要有 来源 / 范围 / 观测面 / 环境假设 / 完成定义 / 设计 / 验证命令 / 证据；轻量卡要有 问题 / 完成定义 / 证据。
 - **检查的 kind。** `test` `property` `inject` `cmd` `grep` `author` `measure`。其中 test、property、cmd、grep 要把目标写在反引号里。
 - **占位符。** 模板用 `⟨…⟩` 标占位（不用 `<…>`，因为代码里的泛型合法）。状态离开 todo 后还有占位符，lint 失败。
-- **RED 声明的语法是严格的。** 以 `RED:` 或 `RED(<profile>):` 开头的行必须是 `<7–64 位十六进制 commit> <非空过滤串>`；分支名、`HEAD`、占位符、空过滤串都是错误，不会被悄悄忽略。行尾 `# D1, D2` 是注释。`RED: none <理由>` 只允许用在非行为卡。
+- **RED 声明的语法是严格的。** 以 `RED:` 或 `RED(<profile>):` 开头的行必须是 `<7–64 位十六进制 commit> <非空过滤串>`；分支名、`HEAD`、占位符、空过滤串都是错误，不会被悄悄忽略。行尾 `# D1, D2`（或 `# D1 D2`）是注释，标出这条声明证明哪几条判据；以 `# D<n>` 开头却解析不了的行尾是错误，不会悄悄变成过滤串的一部分。`RED: none <理由>` 只允许用在非行为卡。
 - **RED 的要求。** feat、fix、perf 卡进入 awaiting-author 或 done 时，必须有 `RED:` 或 `keel-inject`。
-- **done 的要求。** 需要一行覆盖全部 gate 步骤、且每步退出码为 0 的 `GATE: … ok` 回执，并且所有 author 类检查都带「已确认：日期」。卡变成 done 的那次提交里，回执要有记录，而且记录里的树就是当前要提交的树（见「回执与日志」）。已经 done 的卡不会再被重新判定。
+- **done 的要求。** 需要一行覆盖全部 gate 步骤、且每步退出码为 0 的 `GATE: … ok` 回执，并且所有 author 类检查都带「已确认：日期」。
+- **收尾判定（只判一次，在卡收尾的那次提交）。** 卡第一次进入 awaiting-author 或 done 的那次提交要满足：每条 `RED:` 和每个 `keel-inject` 都有 `verify-red` 留下的验证记录（没人复验过的声明不算数）；有一行覆盖全部步骤的 `GATE: … ok` 回执，回执有记录，记录里的树就是这次要提交的树（见「回执与日志」）。awaiting-author 也一样：只剩作者手测，机器能查的证据必须已经齐了。之后不再重判：作者在 awaiting-author 上补「已确认」改成 done，回执和声明都没变，就不重判；卡在分支上已经收尾，合并进主干时也不重判（合并提交的任一父提交里它已是 done）。合并后的主干是否全绿，是下一次会话开始时 `keel gate` 的事。
+- **收尾顺序。** 先 `verify-red`，再 `gate --record`，然后把状态改成 done（或 awaiting-author），和实现一起提交。先改状态再跑 `gate --record` 也可以：gate 里的 `keel lint` 步骤知道这张卡的回执正在生成，不会因此失败。
 - **gate 层级。** front matter 写 `gate: release`，回执就要包含这个层级的步骤，也就是要用 `keel gate --tier release --record` 来记录。
 - **锚点。** 卡的锚点是开卡提交（冻结点）；如果 `baseline:` 写的 commit 更早，就用 `baseline:`。从锚点比起，卡的全部工作都在 diff 里，无论它提交在哪个分支上。在主干上直接提交时，与 `guard.base` 的合并基点就是 HEAD 本身，不传 `--card` 时只比较了未提交的改动。比冻结点晚的 `baseline:` 不起作用：它只能扩大比较范围，不能缩小。
+- **卡名。** `<type>-<slug>.md`，slug 是小写 kebab-case，允许点号写版本号（`release-1.2.0`）。
 - **不解析的地方。** 代码块和 HTML 注释里的内容不算声明。
 - **修订。** `## 修订` 下写「D<n> … 作者确认 YYYY-MM-DD」的条目，`freeze-check` 才放行对应编号的改动。
 - **允许弱化。** `WEAKEN-OK: <测试文件> <理由>（作者确认 YYYY-MM-DD）` 让 `assert-guard` 放过那个文件。
@@ -180,6 +183,7 @@ link = ["web/node_modules"]
 [tests]                       # assert-guard 与 keel-inject 用
 paths = ["tests/**"]          # 什么是测试文件（故障补丁不得改它们）
 inline_paths = ["src/**"]     # 另外要统计断言的位置（Rust 的内联测试和 debug_assert）
+inline_marker = '#\[cfg\(test\)\]'  # 可选：inline_paths 里测试区域的起始行；skip 和早退出只在区域内算，断言仍按整个文件算
 assert_patterns = ['…']
 skip_patterns = ['…']
 suspicious_patterns = ['…']   # 早退出、永远相等
@@ -243,5 +247,6 @@ keel adopt --stack cargo     # 没有 keel.toml 时从预设生成；已有就�
 - 回执里的 `+dirty` 表示跑的时候有未提交改动。这是常态：回执通常和实现在同一次提交里写进卡。
 - **记录。** `gate --record` 只在 gate 通过时写入。它把被测的树提交到 `refs/keel/gate/<sha>`，提交信息就是回执；回执里的 `tree:<hash>` 指向这棵树。做法同 git-test 按树记录结果。手写的回执没有记录，lint 不认。
 - **什么改动会让回执过期。** 回执绑定的是被测的树，但不包括 `[gate] unbound` 里的路径；默认不包括测试路径以外的 markdown。所以跑完 gate 再写证据、写收尾说明、改卡片，都不必重跑。改了代码或测试，回执就过期，lint 会列出改了哪些文件。在 pre-commit hook 里判定的是要提交的 index，不是工作树：没暂存的改动不影响这次提交。
+- **共用工作树。** 别的会话没提交的改动也会被 gate 测进去。提交时这些改动不在 index 里，hook 会指出「gate 测了这次提交不包含的改动」。这时先暂存要提交的内容，再跑 `keel gate --staged --record <卡>`：它把 index 检出到临时 worktree（依赖按所有 profile 的 `link` 链过去，构建缓存用 `.keel/cache/`），测的就是要提交的树；工作树和 index 都不会被 stash 或改动。
 - **偶发。** 步骤设了 `retries = N` 时，全量运行里失败的测试会被单独重跑 N 次。每次都通过就算偶发：回执记为 `[…/1flaky]`，记录里写出它的名字，不阻塞这次 gate。单独跑也失败的，是真失败。失败数超过 `max_flaky` 时，说明构建坏了，不重跑。keel 无法逐个列出名字的失败（名字数与失败数对不上）也不重跑。偶发不是修复，它的名字留在记录里，供你另开卡去修。默认 `retries = 0`，就是不重跑。
 - **外部步骤。** `external = true` 的步骤失败时，`gate --record` 会在卡的锚点上再跑一次这个步骤。锚点也失败，说明不是这张卡造成的：回执记为 `name=1(base)`，不阻塞这张卡，记录里写明两边的退出码。锚点通过而这里失败，就是这张卡的问题，照常阻塞。

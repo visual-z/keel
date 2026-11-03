@@ -68,9 +68,10 @@ usage: keel [--root DIR] <command> [args]
   assert-guard [--base B | --card CARD]
                                the diff (from the merge base, or from where the
                                card opened) weakens no test
-  gate [--record CARD] [--tier T] [--keep-going] [--only a,b]
+  gate [--record CARD] [--staged] [--tier T] [--keep-going] [--only a,b]
                                run every gate step, print a receipt; --record
-                               binds it to the tested tree and guards the card
+                               binds it to the tested tree and guards the card;
+                               --staged tests exactly the index, in a worktree
   replay [card…] [--since REV] [--strict]
                                re-apply every injected fault to HEAD: its tests
                                must still go red
@@ -285,6 +286,7 @@ func dispatch(root, cmd string, args []string, stdout, stderr io.Writer) error {
 		keep := fs.Bool("keep-going", false, "run every step even after a failure")
 		only := fs.String("only", "", "comma-separated steps")
 		tier := fs.String("tier", "", "also run the steps of this tier")
+		staged := fs.Bool("staged", false, "test exactly what is staged, in a throwaway worktree")
 		if _, err := parse(fs, args); err != nil {
 			return err
 		}
@@ -294,7 +296,7 @@ func dispatch(root, cmd string, args []string, stdout, stderr io.Writer) error {
 				steps = append(steps, s)
 			}
 		}
-		return Gate(root, cfg, gateOpts{record: *record, keepGoing: *keep, only: steps, tier: *tier}, stdout)
+		return Gate(root, cfg, gateOpts{record: *record, keepGoing: *keep, only: steps, tier: *tier, staged: *staged}, stdout)
 	case "replay":
 		since := fs.String("since", "", "only cards changed since this revision (a tag or commit)")
 		strict := fs.Bool("strict", false, "faults that cannot be replayed fail too")
@@ -329,7 +331,7 @@ func dispatch(root, cmd string, args []string, stdout, stderr io.Writer) error {
 				{"freeze-check", func() error { return freezeCheck(root, cfg, nil, true, stdout) }},
 				{"check-docs", func() error { return CheckDocs(root, cfg, stdout) }},
 				{"check-boundaries", func() error { return CheckBoundaries(root, cfg, stdout) }},
-				{"assert-guard", func() error { return AssertGuard(root, cfg, "", "", stdout) }},
+				{"assert-guard", func() error { return assertGuard(root, cfg, "", "", true, stdout) }},
 			} {
 				if err := step.fn(); err != nil {
 					fmt.Fprintf(stderr, "FAIL  %s\n", err)

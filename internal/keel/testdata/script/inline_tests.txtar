@@ -1,0 +1,91 @@
+# Inline tests (Rust's #[cfg(test)] modules in src): with inline_marker, a
+# skip or an early exit counts only inside a test region, so product code
+# may exit; inside the region it is still a weakened test. Assertions count
+# in the whole file: a product debug_assert is an invariant check.
+repo
+cp keel-inline.toml keel.toml
+mkdir src
+cp main.rs src/main.rs
+commit 'feat: a main with tests'
+exec git checkout -q -b work
+
+# An exit in product code is not a weakened test.
+cp main-exit.rs src/main.rs
+exec keel assert-guard
+stdout '0 problem'
+
+# The same exit inside the test module is.
+cp test-exit.rs src/main.rs
+! exec keel assert-guard
+stderr 'src/main.rs: 1 early-exit'
+
+# Dropping a product assertion is still a weakening.
+cp main-noassert.rs src/main.rs
+! exec keel assert-guard
+stderr 'src/main.rs: assertions dropped'
+
+-- keel-inline.toml --
+[keel]
+version = "0.0.0-dev"
+
+[[gate.step]]
+name = "unit"
+cmd = ["sh", "tests/run.sh", ""]
+runner = "cargo"
+
+[tests]
+paths = ["tests/**"]
+inline_paths = ["src/**"]
+inline_marker = '#\[cfg\(test\)\]'
+assert_patterns = ['\bcheck\b']
+skip_patterns = ['\bskip\b']
+suspicious_patterns = ['\bexit 0\b']
+-- main.rs --
+fn main() {
+    let n = run();
+    check n;
+}
+
+#[cfg(test)]
+mod tests {
+    fn adds() {
+        check 1;
+    }
+}
+-- main-exit.rs --
+fn main() {
+    let n = run();
+    check n;
+    exit 0;
+}
+
+#[cfg(test)]
+mod tests {
+    fn adds() {
+        check 1;
+    }
+}
+-- test-exit.rs --
+fn main() {
+    let n = run();
+    check n;
+}
+
+#[cfg(test)]
+mod tests {
+    fn adds() {
+        exit 0;
+        check 1;
+    }
+}
+-- main-noassert.rs --
+fn main() {
+    let n = run();
+}
+
+#[cfg(test)]
+mod tests {
+    fn adds() {
+        check 1;
+    }
+}

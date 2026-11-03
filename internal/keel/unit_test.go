@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -466,5 +467,31 @@ func TestAMismatchRunsThePinnedReleaseInstallingItFromAVerifiedDownload(t *testi
 	t.Setenv(switchedEnv, "1.1.0")
 	if _, err := loadPinned(dir, io.Discard); err == nil || !strings.Contains(err.Error(), "already switched") || ran != nil {
 		t.Fatalf("a second switch must refuse: %v", err)
+	}
+}
+
+func TestStagedWorktreeLinksEveryProfileFromTheRepositoryRoot(t *testing.T) {
+	cfg := &Config{Red: RedConfig{Link: []string{"node_modules"}, Profile: map[string]RedConfig{
+		"web": {Cwd: "web", Link: []string{"web/node_modules"}},
+		"dup": {Link: []string{"node_modules"}},
+	}}}
+	got := strings.Join(linkAll(cfg).Link, ",")
+	if got != "node_modules,web/node_modules" {
+		t.Fatalf("links = %s", got)
+	}
+}
+
+func TestInlineTestRegionsEndWithTheirBlockOrItem(t *testing.T) {
+	text := "fn main() {\n    exit(0);\n}\n#[cfg(test)]\nmod tests {\n    fn a() {\n    }\n}\nfn after() {}\n#[cfg(test)] mod more;\nfn last() {}\n"
+	reg := testRegions(text, regexp.MustCompile(`#\[cfg\(test\)\]`))
+	want := []int{4, 5, 6, 7, 8, 10}
+	for ln := 1; ln <= 11; ln++ {
+		in := false
+		for _, w := range want {
+			in = in || w == ln
+		}
+		if reg[ln] != in {
+			t.Fatalf("line %d: in test region = %v, want %v", ln, reg[ln], in)
+		}
 	}
 }

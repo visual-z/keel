@@ -99,8 +99,11 @@ type RedConfig struct {
 }
 
 type TestsSection struct {
-	Paths              []string `toml:"paths"`
-	InlinePaths        []string `toml:"inline_paths"`
+	Paths       []string `toml:"paths"`
+	InlinePaths []string `toml:"inline_paths"`
+	// InlineMarker: a regex for the line that opens an inline test region in
+	// inline_paths (Rust: `#\[cfg\(test\)\]`). Unset, the whole file counts.
+	InlineMarker       string   `toml:"inline_marker"`
 	AssertPatterns     []string `toml:"assert_patterns"`
 	SkipPatterns       []string `toml:"skip_patterns"`
 	SuspiciousPatterns []string `toml:"suspicious_patterns"`

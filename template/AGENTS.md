@@ -26,7 +26,7 @@
 - 只变异改动过的代码：`keel mutate`
 - 完整手册：`docs/KEEL.md`
 
-**完成** = 本卡 `gate --record` 全绿（含 guard）+ 本卡 `verify-red` 通过 + 卡里 author 类检查由作者确认。
+**完成** = 本卡 `gate --record` 全绿（含 guard）+ 本卡 `verify-red` 通过 + 卡里 author 类检查由作者确认。前两样在进入 `awaiting-author` 时就要齐，收尾的那次提交会检查。
 
 ## 边界
 

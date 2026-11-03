@@ -1,0 +1,176 @@
+# A card is judged once, on the commit where it finishes (awaiting-author or
+# done): its claims must have been verified by verify-red and its receipt
+# must be bound to the tree being finished. A card finished on a branch is
+# not re-judged by the merge, an author confirmation later is not a new
+# closing, and a gate's own lint step does not demand the receipt the gate is
+# about to write.
+repo
+exec keel adopt
+exec sh -c 'echo map > AGENTS.md'
+exec sh -c 'printf "\n[[gate.step]]\nname = \"cards\"\ncmd = [\"keel\", \"lint\"]\n" >> keel.toml'
+commit 'chore: adopt keel'
+setvalue 3
+commit 'test: pin add while it is wrong' RED
+expand fix.tmpl docs/tasks/fix-add.md
+commit 'docs(tasks): open fix-add'
+setvalue 4
+
+# A claim nobody re-ran cannot finish a card, and awaiting-author needs the
+# machine evidence too: only the author's hand checks may be left.
+exec sh -c 'sed -i.bak "s/status: doing/status: awaiting-author/" docs/tasks/fix-add.md && rm docs/tasks/fix-add.md.bak'
+! exec keel lint docs/tasks/fix-add.md
+stdout 'claims never verified: line \d+ \(RED adds_two\)'
+stdout 'an awaiting-author card needs a `GATE'
+exec sh -c 'echo "GATE: 0123456789ab ok tree:0123456789ab cards=0 (2026-01-01)" >> docs/tasks/fix-add.md'
+! exec keel lint docs/tasks/fix-add.md
+stdout 'the latest GATE receipt does not show every gate step exiting 0'
+
+# Verified and recorded, it finishes. The gate runs keel's own checks first
+# (cards before unit, whatever keel.toml says) and keeps the configured
+# order in the receipt.
+exec keel verify-red docs/tasks/fix-add.md
+exec git for-each-ref refs/keel/verified/
+stdout commit
+exec keel gate --record docs/tasks/fix-add.md
+stdout '(?s)gate  cards.*gate  unit'
+stdout 'GATE: .* unit=0\[2p/0f\] cards=0 guard=0'
+exec keel lint docs/tasks/fix-add.md
+exec git add -A
+exec git commit -q -m 'fix: add adds'
+
+# Other work lands; the author confirms later. Confirming is not a new
+# closing: the receipt was judged when the card finished.
+exec sh -c 'echo other > other.txt'
+commit 'chore: other work'
+exec sh -c 'sed -i.bak "s/status: awaiting-author/status: done/; s/打开看看/打开看看  已确认：2026-01-02/" docs/tasks/fix-add.md && rm docs/tasks/fix-add.md.bak'
+exec git add -A
+exec git commit -q -m 'docs(tasks): confirm fix-add'
+exec git log --format=%s -1
+stdout 'confirm fix-add'
+
+# A card closed on a branch is not re-judged when the branch is merged,
+# though the merged tree is not the tree its gate tested. The clean merge
+# runs the checks too (pre-merge-commit).
+# Marking it done before recording is fine: the gate's lint step does not
+# ask for the receipt the gate is about to write.
+exec git checkout -q -b side
+cp chore.md docs/tasks/chore-b.md
+commit 'docs(tasks): open chore-b'
+exec sh -c 'sed -i.bak "s/status: doing/status: done/" docs/tasks/chore-b.md && rm docs/tasks/chore-b.md.bak'
+! exec keel lint docs/tasks/chore-b.md
+stdout 'a done card needs a `GATE'
+exec keel gate --record docs/tasks/chore-b.md
+exec git add -A
+exec git commit -q -m 'chore: close chore-b'
+exec git checkout -q main
+exec sh -c 'echo more > more.txt'
+commit 'chore: more on main'
+exec git merge -q --no-ff -m 'Merge branch side' side
+exec git log --format=%s -1
+stdout 'Merge branch side'
+exec keel lint
+
+# A conflicted merge finished with `git commit` is judged the same way.
+exec git checkout -q -b side3
+cp chore.md docs/tasks/chore-e.md
+exec sh -c 'echo side > conflict.txt'
+commit 'docs(tasks): open chore-e'
+exec sh -c 'sed -i.bak "s/status: doing/status: done/" docs/tasks/chore-e.md && rm docs/tasks/chore-e.md.bak'
+exec keel gate --record docs/tasks/chore-e.md
+exec git add -A
+exec git commit -q -m 'chore: close chore-e'
+exec git checkout -q main
+exec sh -c 'echo main > conflict.txt'
+commit 'chore: conflict on main'
+! exec git merge -q side3
+exec sh -c 'echo both > conflict.txt'
+exec git add conflict.txt
+exec git commit -q -m 'Merge branch side3'
+exec git log --format=%s -1
+stdout 'Merge branch side3'
+
+# A clean merge is still checked (pre-merge-commit): a card closed without
+# a receipt on a branch committed with --no-verify does not get in by merge.
+exec git checkout -q -b side2 HEAD~1
+cp chore.md docs/tasks/chore-d.md
+exec sh -c 'sed -i.bak "s/status: doing/status: done/" docs/tasks/chore-d.md && rm docs/tasks/chore-d.md.bak'
+commit 'chore: close chore-d without a gate'
+exec git checkout -q main
+! exec git merge -q --no-ff -m 'Merge branch side2' side2
+stderr 'a done card needs a `GATE'
+exec git merge --abort
+
+# Another session's uncommitted edit in a shared worktree: the gate tested
+# it, the commit leaves it out. The hook says so, and `--staged` tests
+# exactly what is staged without touching the other session's files.
+cp chore.md docs/tasks/chore-c.md
+commit 'docs(tasks): open chore-c'
+exec sh -c 'echo foreign > more.txt'
+exec keel gate --record docs/tasks/chore-c.md
+exec sh -c 'sed -i.bak "s/status: doing/status: done/" docs/tasks/chore-c.md && rm docs/tasks/chore-c.md.bak'
+exec git add docs/tasks/chore-c.md
+! exec git commit -q -m 'chore: close chore-c'
+stderr 'uncommitted changes to more.txt, which this commit leaves out'
+# --staged tests the index, not the working tree: an unstaged break does not
+# fail it, and it does fail the plain gate.
+setvalue 5
+! exec keel gate
+exec keel gate --staged --record docs/tasks/chore-c.md
+stdout 'testing the staged tree'
+setvalue 4
+exec git add docs/tasks/chore-c.md
+exec git commit -q -m 'chore: close chore-c'
+exec git log --format=%s -1
+stdout 'close chore-c'
+exec git diff --name-only
+stdout '^more.txt$'
+
+# The hook guards what is committed: another session's unstaged weakening
+# of a test is not this commit's, though the working tree has it.
+exec sh -c 'sed -i.bak "/echoes_value/d" tests/cases.sh && rm tests/cases.sh.bak'
+! exec keel assert-guard
+stdout '1 problem'
+exec sh -c 'echo note > NOTES.md'
+exec git add NOTES.md
+exec git commit -q -m 'docs: add a note'
+exec git log --format=%s -1
+stdout 'add a note'
+
+-- fix.tmpl --
+---
+type: fix
+status: doing
+weight: light
+created: 2026-01-01
+---
+
+# fix add
+
+## 问题
+
+x
+
+## 完成定义
+
+- **D1** adds.
+  - 检：test `adds_two`
+- **D2** looks right.
+  - 检：author 打开看看
+
+## 证据
+
+RED: $RED adds_two  # D1
+-- chore.md --
+---
+type: chore
+status: doing
+weight: light
+created: 2026-01-01
+---
+## 问题
+x
+## 完成定义
+- **D1** x
+  - 检：test `adds_two`
+## 证据
+RED: none — process only

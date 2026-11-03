@@ -184,6 +184,9 @@ func VerifyRed(root string, cfg *Config, cardPath string, o verifyOpts, w io.Wri
 	for _, f := range faults {
 		retainFault(root, f.inj, f.source)
 	}
+	if err := WriteVerification(root, card); err != nil {
+		return err
+	}
 	fmt.Fprintf(w, "ok      %d RED claim(s), %d injected fault(s) verified\n", len(card.Reds), len(card.Injects))
 	return nil
 }

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -28,7 +29,9 @@ func lint(root string, cfg *Config, cards []string, staged bool, w io.Writer) er
 		if err != nil {
 			return err
 		}
-		probs := LintCard(card, cfg.ReceiptRuleFor(card))
+		rule := cfg.ReceiptRuleFor(card)
+		rule.Pending = recordingNow(root, card)
+		probs := LintCard(card, rule)
 		for _, t := range cardTiers(card) {
 			if !contains(cfg.Tiers(), t) {
 				probs = append(probs, fmt.Sprintf("`gate: %s` names a tier no gate step has; declared: %s", t, orStr(strings.Join(cfg.Tiers(), ", "), "none")))
@@ -195,6 +198,13 @@ func anyMatch(res []*regexp.Regexp, s string) bool {
 // With a card, the diff starts at the card's anchor (see CardAnchor), so it
 // covers the card's whole work whichever branch it was committed on.
 func AssertGuard(root string, cfg *Config, base, card string, w io.Writer) error {
+	return assertGuard(root, cfg, base, card, false, w)
+}
+
+// assertGuard with cached compares the index instead of the working tree:
+// the hook and `gate --staged` judge the commit being made, and another
+// session's unstaged edits are not part of it.
+func assertGuard(root string, cfg *Config, base, card string, cached bool, w io.Writer) error {
 	t := cfg.Tests
 	scope := append(append([]string{}, t.Paths...), t.InlinePaths...)
 	if len(scope) == 0 {
@@ -234,12 +244,52 @@ func AssertGuard(root string, cfg *Config, base, card string, w io.Writer) error
 	// A move across the edge of the test paths is not a move for the guard:
 	// out of them it hides a test as surely as deleting it, and into them
 	// every line is new to the guard, its early exits too.
-	r, err := Run(root, nil, 0, "", "git", "-c", "core.quotePath=false", "diff", "--no-color", "--unified=0", "--find-renames", mb, "--")
+	diffArgs := func(extra ...string) []string {
+		a := []string{"-c", "core.quotePath=false", "diff"}
+		if cached {
+			a = append(a, "--cached")
+		}
+		return append(a, extra...)
+	}
+	r, err := Run(root, nil, 0, "", "git", diffArgs("--no-color", "--unified=0", "--find-renames", mb, "--")...)
 	if err != nil {
 		return err
 	}
+	// Inline tests (Rust's `#[cfg(test)] mod tests` beside product code): with
+	// inline_marker set, only the regions it opens are tests for skips and
+	// early exits, so a `process::exit` in main.rs is not a weakened test.
+	// Assertions count in the whole file: product assertions are invariant
+	// checks too (INVARIANTS.md), and dropping one weakens a check.
+	var marker *regexp.Regexp
+	if t.InlineMarker != "" {
+		if marker, err = regexp.Compile(t.InlineMarker); err != nil {
+			return failf("bad tests.inline_marker %q in keel.toml: %v", t.InlineMarker, err)
+		}
+	}
+	regionCache := map[string][]bool{}
+	inTest := func(rev, path string, ln int) bool {
+		if marker == nil || GlobMatch(path, t.Paths) || !GlobMatch(path, t.InlinePaths) {
+			return true
+		}
+		key := rev + "\x00" + path
+		reg, ok := regionCache[key]
+		if !ok {
+			var text string
+			switch {
+			case rev != "":
+				text, _ = gitShow(root, rev, path)
+			case cached:
+				text, _ = gitShow(root, "", path)
+			default:
+				text = readFile(filepath.Join(root, path))
+			}
+			reg = testRegions(text, marker)
+			regionCache[key] = reg
+		}
+		return ln > 0 && ln < len(reg) && reg[ln]
+	}
 	stats := map[string]*guardStats{}
-	count := func(file, line string) {
+	count := func(file, line string, test bool) {
 		if file == "" || line == "" || (line[0] != '+' && line[0] != '-') || !GlobMatch(file, scope) {
 			return
 		}
@@ -256,10 +306,10 @@ func AssertGuard(root string, cfg *Config, base, card string, w io.Writer) error
 				s.assertDel++
 			}
 		}
-		if line[0] == '+' && anyMatch(skips, body) {
+		if line[0] == '+' && test && anyMatch(skips, body) {
 			s.skipAdd++
 		}
-		if line[0] == '+' && anyMatch(susp, body) {
+		if line[0] == '+' && test && anyMatch(susp, body) {
 			s.suspAdd++
 		}
 	}
@@ -279,12 +329,19 @@ func AssertGuard(root string, cfg *Config, base, card string, w io.Writer) error
 	}
 	type move struct{ from, to string }
 	var moves []move
-	current, renameFrom, inHeader := "", "", false
+	current, oldPath, renameFrom, inHeader := "", "", "", false
+	oldLn, newLn := 0, 0
+	hunk := func(line string) {
+		if m := hunkHeader.FindStringSubmatch(line); m != nil {
+			oldLn, _ = strconv.Atoi(m[1])
+			newLn, _ = strconv.Atoi(m[2])
+		}
+	}
 	for _, line := range lines(r.Stdout) {
 		// File headers only occur between `diff --git` and the first `@@`; a
 		// removed line whose content starts with `--` is not one.
 		if strings.HasPrefix(line, "diff --git ") {
-			current, renameFrom, inHeader = "", "", true
+			current, oldPath, renameFrom, inHeader = "", "", "", true
 			continue
 		}
 		if inHeader {
@@ -293,23 +350,36 @@ func AssertGuard(root string, cfg *Config, base, card string, w io.Writer) error
 				renameFrom = strings.TrimPrefix(line, "rename from ")
 			case strings.HasPrefix(line, "rename to "):
 				moves = append(moves, move{renameFrom, strings.TrimPrefix(line, "rename to ")})
-			case strings.HasPrefix(line, "--- a/"), strings.HasPrefix(line, "+++ b/"):
+			case strings.HasPrefix(line, "--- a/"):
+				current, oldPath = line[6:], line[6:]
+			case strings.HasPrefix(line, "+++ b/"):
 				current = line[6:]
 			case strings.HasPrefix(line, "@@"):
 				inHeader = false
+				hunk(line)
 			}
 			continue
 		}
 		if strings.HasPrefix(line, "@@") {
+			hunk(line)
 			continue
+		}
+		test := true
+		switch {
+		case strings.HasPrefix(line, "-"):
+			test = inTest(mb, orStr(oldPath, current), oldLn)
+			oldLn++
+		case strings.HasPrefix(line, "+"):
+			test = inTest("", current, newLn)
+			newLn++
 		}
 		// A move across the edge is judged below, from the whole file.
 		if n := len(moves); n > 0 && moves[n-1].to == current && GlobMatch(moves[n-1].from, baseScope) != GlobMatch(current, scope) {
 			continue
 		}
-		count(current, line)
+		count(current, line, test)
 	}
-	deleted, _ := Git(root, "-c", "core.quotePath=false", "diff", "--name-only", "--diff-filter=D", "--find-renames", mb, "--")
+	deleted, _ := Git(root, diffArgs("--name-only", "--diff-filter=D", "--find-renames", mb, "--")...)
 	var probs []string
 	for _, f := range strings.Fields(deleted) {
 		if (GlobMatch(f, t.Paths) || GlobMatch(f, baseTests)) && !allowed[f] {
@@ -321,13 +391,13 @@ func AssertGuard(root string, cfg *Config, base, card string, w io.Writer) error
 		case inFrom && !inTo && GlobMatch(m.from, baseTests) && !allowed[m.from]:
 			probs = append(probs, fmt.Sprintf("%s: test file moved out of the test paths to %s", m.from, m.to))
 		case !inFrom && inTo:
-			whole, err := Run(root, nil, 0, "", "git", "diff", "--no-color", "--unified=0", "--no-renames", mb, "--", m.to)
+			whole, err := Run(root, nil, 0, "", "git", diffArgs("--no-color", "--unified=0", "--no-renames", mb, "--", m.to)...)
 			if err != nil {
 				return err
 			}
 			for _, line := range lines(whole.Stdout) {
 				if !strings.HasPrefix(line, "+++ ") && !strings.HasPrefix(line, "--- ") {
-					count(m.to, line)
+					count(m.to, line, true)
 				}
 			}
 		}
@@ -360,6 +430,41 @@ func AssertGuard(root string, cfg *Config, base, card string, w io.Writer) error
 		return failf("%s\n      If intended, the card must say `WEAKEN-OK: <path> <reason>（作者确认 YYYY-MM-DD）`", strings.Join(probs, "\n"))
 	}
 	return nil
+}
+
+var hunkHeader = regexp.MustCompile(`^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@`)
+
+// testRegions marks, by 1-based line number, the lines of text inside an
+// inline test region: from a line the marker matches to the end of the
+// brace block that follows it (or to the `;` of an item without one, like
+// `#[cfg(test)] mod tests;`). Braces inside strings are not special-cased:
+// the marker opens a region that is at worst slightly too large.
+func testRegions(text string, marker *regexp.Regexp) []bool {
+	ls := lines(text)
+	reg := make([]bool, len(ls)+2)
+	for i := 0; i < len(ls); i++ {
+		if !marker.MatchString(ls[i]) {
+			continue
+		}
+		depth, opened := 0, false
+		j := i
+		for ; j < len(ls); j++ {
+			reg[j+1] = true
+			line := ls[j]
+			if j == i {
+				line = marker.ReplaceAllString(line, "")
+			}
+			depth += strings.Count(line, "{") - strings.Count(line, "}")
+			if strings.Contains(line, "{") {
+				opened = true
+			}
+			if (opened && depth <= 0) || (!opened && strings.Contains(line, ";")) {
+				break
+			}
+		}
+		i = j
+	}
+	return reg
 }
 
 func CheckBoundaries(root string, cfg *Config, w io.Writer) error {

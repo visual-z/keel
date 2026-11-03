@@ -1,0 +1,71 @@
+# A `# D<n>` note after a RED filter names the criteria it proves; however
+# it is separated, it is never part of the filter. A note that does not
+# parse is an error, not a longer filter that silently selects nothing.
+repo
+setvalue 3
+commit 'test: pin add' RED
+setvalue 4
+expand spaced.tmpl docs/tasks/fix-add.md
+exec keel lint docs/tasks/fix-add.md
+exec keel verify-red --no-green docs/tasks/fix-add.md
+stdout 'RED     [0-9a-f]+  adds_two$'
+
+expand comma.tmpl docs/tasks/fix-add.md
+exec keel lint docs/tasks/fix-add.md
+
+expand prose.tmpl docs/tasks/fix-add.md
+! exec keel lint docs/tasks/fix-add.md
+stdout 'the `# D<n>` note must end the line'
+
+# Dots are allowed in a slug, for versions.
+exec keel adopt
+exec keel new release 1.2.0
+exists docs/tasks/release-1.2.0.md
+exec keel lint docs/tasks/release-1.2.0.md
+! exec keel new release 1..2
+stderr 'kebab-case'
+
+-- spaced.tmpl --
+---
+type: fix
+status: doing
+weight: light
+created: 2026-01-01
+---
+## 问题
+x
+## 完成定义
+- **D1** adds.
+  - 检：test `adds_two`
+- **D2** adds again.
+  - 检：test `adds_two`
+## 证据
+RED: $RED adds_two  # D1 D2
+-- comma.tmpl --
+---
+type: fix
+status: doing
+weight: light
+created: 2026-01-01
+---
+## 问题
+x
+## 完成定义
+- **D1** adds.
+  - 检：test `adds_two`
+## 证据
+RED: $RED adds_two  # D1, D2
+-- prose.tmpl --
+---
+type: fix
+status: doing
+weight: light
+created: 2026-01-01
+---
+## 问题
+x
+## 完成定义
+- **D1** adds.
+  - 检：test `adds_two`
+## 证据
+RED: $RED adds_two  # D1 and the rest
