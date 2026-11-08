@@ -163,7 +163,7 @@ var mutants = []mutant{
 	{"tiered steps run by default", "gate.go", "\t\tif step.Tier != \"\" && step.Tier != o.tier {", "\t\tif false {"},
 	{"card tier not required", "gate.go", "\t\tif missing := missingTiers(cfg, card, o.tier); len(missing) > 0 {", "\t\tif missing := missingTiers(cfg, card, o.tier); false {\n\t\t\t_ = missing"},
 	{"any step may claim base", "card.go", "\t\tif m[2] == \"0\" || (m[3] != \"\" && rule.External[m[1]]) {", "\t\tif m[2] == \"0\" || m[3] != \"\" {"},
-	{"external failure always excused", "gate.go", "\t\t\tif base != 0 {", "\t\t\tif true || rels[card] && hit {"},
+	{"external failure always excused", "gate.go", "\t\t\tif base != 0 {", "\t\t\tif true {"},
 	// faults, dependencies, docs, toolchain
 	{"fault merge conflict ignored", "fault.go", "\tif !ok {\n\t\tconflicts := lines(out)[1:]", "\tif false {\n\t\tconflicts := lines(out)[1:]"},
 	{"decayed fault passes replay", "fault.go", "\tif decayed > 0 || (o.strict && skipped+abnormal > 0) {", "\tif o.strict && skipped+abnormal > 0 {"},
