@@ -1,0 +1,77 @@
+# A host that refuses refs/keel/* makes sync fail, so nobody believes the
+# evidence was shared. A push sends only the evidence its own cards
+# reference: a snapshot retained for a card on another, unpushed branch
+# stays on this machine.
+mkdir proj
+cd proj
+repo
+exec keel adopt
+exec sh -c 'echo map > AGENTS.md'
+commit 'chore: adopt keel'
+exec git init -q --bare -b main $WORK/remote.git
+exec git remote add origin $WORK/remote.git
+exec git push -q origin main
+
+# A private branch: a card with a verified RED snapshot, never pushed.
+exec git checkout -q -b private
+exec sh -c 'sed -i.bak "s/adds_two 4/adds_two 5/" tests/cases.sh && rm tests/cases.sh.bak'
+exec keel snapshot tests/cases.sh
+cp stdout snap.txt
+exec sh -c 'sed "s/SNAP/$(cat snap.txt)/" $WORK/fix.tmpl > docs/tasks/fix-two.md'
+exec git add docs/tasks/fix-two.md tests/cases.sh
+exec git commit -q --no-verify -m 'test: pin adds_two at five'
+setvalue 5
+exec keel verify-red docs/tasks/fix-two.md
+exec git checkout -q -- calc.txt
+exec sh -c 'git for-each-ref refs/keel/red/ | grep -q $(cat snap.txt)'
+
+# Another branch closes a card and is pushed.
+exec git checkout -q -b feat main
+cp $WORK/chore.md docs/tasks/chore-a.md
+commit 'docs(tasks): open chore-a'
+exec sh -c 'sed -i.bak "s/status: doing/status: done/" docs/tasks/chore-a.md && rm docs/tasks/chore-a.md.bak'
+exec keel gate --record docs/tasks/chore-a.md
+exec git add docs/tasks/chore-a.md
+exec git commit -q -m 'chore: close chore-a'
+exec git push -q origin feat
+exec git --git-dir=$WORK/remote.git for-each-ref --format=%(refname) refs/keel/
+stdout '^refs/keel/closed/'
+! stdout 'refs/keel/red/'
+! stdout 'refs/keel/verified/'
+exec keel sync
+stdout 'sync: origin; 0 closing\(s\) published; 1 evidence ref\(s\) for the cards at HEAD pushed'
+
+# The host refuses evidence refs.
+exec sh -c 'printf "#!/bin/sh\nwhile read o n r; do case \$r in refs/keel/*) echo nope; exit 1;; esac; done\n" > $WORK/remote.git/hooks/pre-receive && chmod +x $WORK/remote.git/hooks/pre-receive'
+exec sh -c 'git --git-dir=$WORK/remote.git for-each-ref --format="delete %(refname)" refs/keel/ | git --git-dir=$WORK/remote.git update-ref --stdin'
+! exec keel sync --push
+stderr 'cannot push evidence to origin'
+
+-- fix.tmpl --
+---
+type: fix
+status: doing
+weight: light
+created: 2026-01-01
+---
+## 问题
+x
+## 完成定义
+- **D1** adds to five.
+  - 检：test `adds_two`
+## 证据
+RED: SNAP adds_two  # D1
+-- chore.md --
+---
+type: chore
+status: doing
+weight: light
+created: 2026-01-01
+---
+## 问题
+x
+## 完成定义
+- **D1** x
+  - 检：test `adds_two`
+## 证据
+RED: none — process only

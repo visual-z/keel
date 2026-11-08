@@ -27,7 +27,7 @@ func CI(root string, cfg *Config, o ciOpts, w io.Writer) error {
 		return failf("keel ci needs full history (a card's freeze point and RED commits are in it): fetch with depth 0, e.g. actions/checkout `fetch-depth: 0`")
 	}
 	if !o.noFetch {
-		if note, ok := transfer(root, cfg, "fetch", cfg.Sync.Remote); !ok {
+		if note, ok := fetchEvidence(root, cfg, cfg.Sync.Remote); !ok {
 			fmt.Fprintf(w, "ci: evidence not fetched from %s (%s); judging with what is here\n", cfg.Sync.Remote, strings.ReplaceAll(note, "\n", " "))
 		}
 	}
@@ -62,13 +62,15 @@ func CI(root string, cfg *Config, o ciOpts, w io.Writer) error {
 		}
 	}
 
-	cs, older, err := closingsIn(root, cfg, base+"..HEAD")
+	cs, older, err := closingsIn(root, cfg, pinAt(root, base), base+"..HEAD")
 	if err != nil {
 		return err
 	}
 	bad := 0
 	for _, c := range cs {
-		at := atCommit(root, cfg, c.commit, "")
+		// Measured from the trunk as it was before this range: once a
+		// branch is merged, its commits are on the trunk branch too.
+		at := atCommit(root, cfg, c.commit, base)
 		probs := at.judge(c.card)
 		if len(probs) == 0 {
 			continue

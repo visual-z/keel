@@ -24,6 +24,20 @@ stdout 'FAIL  docs/tasks/chore-new.md'
 stdout 'an awaiting-author card needs a `GATE'
 ! stdout 'chore-old'
 
+# A branch cannot dodge CI by downgrading its pin: once trunk pins a
+# release that shares evidence, a closing pinned below it is judged.
+exec git checkout -q main
+exec sh -c 'sed -i.bak "s/0.0.0-dev/1.3.0/" keel.toml && rm keel.toml.bak'
+commit 'chore: pin 1.3.0'
+exec git checkout -q -b dodge
+cp card.md docs/tasks/chore-dodge.md
+exec sh -c 'sed -i.bak "s/1.3.0/1.2.0/" keel.toml && rm keel.toml.bak'
+commit 'chore: close chore-dodge under an older pin'
+exec git checkout -q main -- keel.toml
+commit 'chore: back to 1.3.0'
+! exec keel ci --no-fetch
+stdout 'FAIL  docs/tasks/chore-dodge.md'
+
 -- card.md --
 ---
 type: chore

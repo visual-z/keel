@@ -1,0 +1,34 @@
+# On trunk, "trunk moved since the gate" and "I committed untested code
+# since the gate" look the same, so a closing on trunk keeps the exact-tree
+# rule: code committed after the gate makes the receipt stale.
+repo
+exec keel adopt
+exec sh -c 'echo map > AGENTS.md'
+commit 'chore: adopt keel'
+cp chore.md docs/tasks/chore-a.md
+commit 'docs(tasks): open chore-a'
+exec keel gate --record docs/tasks/chore-a.md
+exec git stash -q
+setvalue 5
+exec git add calc.txt
+exec git commit -q --no-verify -m 'feat: untested change'
+exec git stash pop -q
+exec sh -c 'sed -i.bak "s/status: doing/status: done/" docs/tasks/chore-a.md && rm docs/tasks/chore-a.md.bak'
+exec git add docs/tasks/chore-a.md
+! exec keel hook pre-commit
+stdout 'calc.txt'
+
+-- chore.md --
+---
+type: chore
+status: doing
+weight: light
+created: 2026-01-01
+---
+## 问题
+x
+## 完成定义
+- **D1** x
+  - 检：test `adds_two`
+## 证据
+RED: none — process only

@@ -49,10 +49,10 @@ type GateSection struct {
 	// Default: markdown outside the test paths; the hook still checks it.
 	Unbound []string `toml:"unbound"`
 	// ExactTree: a card closes only on exactly the tree its gate tested.
-	// Default false: a closing whose tree differs only because the branch
-	// moved onto a newer trunk (rebase, merge, another session committing to
-	// trunk) passes when the branch's own change is patch-identical to the
-	// tested one, the way git cherry recognises a rebased commit.
+	// Default false: a branch closing whose tree differs only because the
+	// branch moved onto a newer trunk (rebase, merge) passes when the
+	// branch's own diff is identical to the tested one apart from line
+	// positions. A closing on trunk itself always needs the exact tree.
 	ExactTree bool `toml:"exact_tree"`
 }
 

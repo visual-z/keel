@@ -1,6 +1,8 @@
 package keel
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strings"
 )
@@ -15,7 +17,7 @@ type closingAt struct {
 	commit  string   // "" for the commit about to be made
 	parents []string // its parents (for the commit about to be made: HEAD and any MERGE_HEAD)
 	staged  bool     // about to be made from the index (the hook)
-	trunk   string   // the trunk a branch is measured from (default guard.base)
+	trunk   string   // the trunk a branch is measured from: guard.base, or in CI the --base revision
 
 	tree     string
 	treeErr  error
@@ -53,13 +55,41 @@ func (at *closingAt) boundTree() (string, error) {
 	return at.tree, at.treeErr
 }
 
-// trunkBase: where this commit's branch left the trunk ("" if unknown).
+// trunkBase: where this commit's branch left trunk. "" when unknown, and
+// when the commit about to be made is on trunk itself: there "trunk moved
+// since the gate" and "I committed more since the gate" look the same, so
+// work on trunk keeps the exact-tree rule. In CI the trunk is the --base
+// revision, the trunk as it was before the range: once a branch is merged,
+// its commits are on the trunk branch and would be their own merge base.
 func (at *closingAt) trunkBase() string {
 	if !at.baseDone {
 		at.baseDone = true
-		at.base = mergeBaseOf(at.root, at.trunk, orStr(at.commit, "HEAD"))
+		rev := orStr(at.commit, "HEAD")
+		at.base = mergeBaseOf(at.root, at.trunk, rev)
+		if at.commit == "" {
+			if head, ok := ResolveCommit(at.root, "HEAD"); ok && head == at.base {
+				at.base = ""
+			}
+		} else if at.base == at.commit {
+			at.base = ""
+		}
 	}
 	return at.base
+}
+
+// bases: where the tested change and this closing's change start, when the
+// branch moved onto a newer trunk in between. ok=false: nothing moved (any
+// difference is a real change), or it cannot be told.
+func (at *closingAt) bases(rec gateRecord) (recBase, nowBase string, ok bool) {
+	nowBase = at.trunkBase()
+	recBase = rec.base
+	if recBase == "" && !rec.published {
+		recBase = mergeBaseOf(at.root, at.trunk, rec.parent)
+	}
+	if nowBase == "" || recBase == "" || nowBase == recBase {
+		return "", "", false
+	}
+	return recBase, nowBase, true
 }
 
 // mergeBaseOf: where rev left trunk (the local branch first, then origin's).
@@ -171,6 +201,10 @@ func (at *closingAt) receiptProblems(card *Card, last *Receipt) []string {
 // the gate is a real difference, not junk. leftOut (the hook only): the
 // gate tested a change this commit does not carry, typically another
 // session's uncommitted work in a shared worktree. Everything else changed.
+//
+// A published record holds no junk: its tree was cleaned when published,
+// and it has no parent to tell untracked from tracked, so every path it
+// has and the closing lacks is a real difference.
 func (at *closingAt) classify(rec gateRecord, now string) (changed, leftOut, junk []string) {
 	out, _ := Git(at.root, "-c", "core.quotePath=false", "diff", "--name-status", "--no-renames", rec.tree, now)
 	parent := ""
@@ -182,7 +216,7 @@ func (at *closingAt) classify(rec gateRecord, now string) (changed, leftOut, jun
 		if len(f) != 2 {
 			continue
 		}
-		if f[0] == "D" && !trackedAt(at.root, parent, f[1]) && !trackedAt(at.root, rec.parent, f[1]) {
+		if f[0] == "D" && !rec.published && !trackedAt(at.root, parent, f[1]) && !trackedAt(at.root, rec.parent, f[1]) {
 			junk = append(junk, f[1])
 			continue
 		}
@@ -207,7 +241,7 @@ func trackedAt(root, rev, path string) bool {
 
 // sameChange: the trees differ only because the branch moved onto a newer
 // trunk. The branch's own change (from where it left trunk) is
-// patch-identical to the change the gate tested, so the receipt still
+// identical to the change the gate tested (see changeID), so the receipt still
 // speaks for it. A rebase that needed conflicts resolved, or trunk edits
 // within a hunk's context, change the patch and need a new gate. With
 // gate.exact_tree the trees must be identical.
@@ -215,13 +249,9 @@ func (at *closingAt) sameChange(rec gateRecord, now string, junk []string) bool 
 	if at.cfg.Gate.ExactTree {
 		return false
 	}
-	nowBase := at.trunkBase()
-	recBase := rec.base
-	if recBase == "" {
-		recBase = mergeBaseOf(at.root, at.trunk, rec.parent)
-	}
-	if nowBase == "" || recBase == "" || nowBase == recBase {
-		return false // nothing moved: the difference is a real change
+	recBase, nowBase, ok := at.bases(rec)
+	if !ok {
+		return false
 	}
 	recPatch := rec.patch
 	if recPatch == "" {
@@ -241,12 +271,8 @@ func (at *closingAt) sameChange(rec gateRecord, now string, junk []string) bool 
 // trunk differ from the tested tree too, and naming them would send the
 // reader looking in the wrong place.
 func (at *closingAt) ownPaths(rec gateRecord, now string, changed []string) []string {
-	recBase := rec.base
-	if recBase == "" {
-		recBase = mergeBaseOf(at.root, at.trunk, rec.parent)
-	}
-	nowBase := at.trunkBase()
-	if len(changed) == 0 || recBase == "" || nowBase == "" || recBase == nowBase {
+	recBase, nowBase, ok := at.bases(rec)
+	if len(changed) == 0 || !ok {
 		return changed
 	}
 	touched := map[string]bool{}
@@ -265,26 +291,34 @@ func (at *closingAt) ownPaths(rec gateRecord, now string, changed []string) []st
 	return own
 }
 
-// changeID is the patch id of the bound change from base to tree: what
-// `git cherry` compares, ignoring line numbers and whitespace. Binary
-// content is included, so two different binary edits never look alike.
+// changeID identifies the bound change from base to tree, independent of
+// where it lands: the diff with its hunk positions and blob ids left out,
+// the way `git cherry` recognises a rebased commit. Unlike `git patch-id`,
+// whitespace counts (an indentation edit is a code edit in Python, YAML or
+// a Makefile), and binary content is included.
 func changeID(root string, cfg *Config, base, tree string) string {
 	from, err := boundTreeOf(root, cfg, base)
 	if err != nil {
 		return ""
 	}
-	diff, _, ok := GitIn(root, "", nil, "diff", "--binary", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", from, tree)
-	if !ok {
+	r, err := Run(root, nil, 0, "", "git", "diff", "--binary", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", from, tree)
+	if err != nil || r.Code != 0 {
 		return ""
 	}
-	if diff == "" {
+	if r.Stdout == "" {
 		return "empty"
 	}
-	out, _, ok := GitIn(root, diff+"\n", nil, "patch-id", "--stable")
-	if f := strings.Fields(out); ok && len(f) > 0 {
-		return f[0]
+	h := sha256.New()
+	for _, l := range strings.SplitAfter(r.Stdout, "\n") {
+		switch {
+		case strings.HasPrefix(l, "index "):
+			continue // blob ids differ whenever the file around the change does
+		case strings.HasPrefix(l, "@@"):
+			l = "@@\n" // positions move with trunk; the hunk's lines do not
+		}
+		h.Write([]byte(l))
 	}
-	return ""
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // ---- records: the local gate record, or its published form

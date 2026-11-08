@@ -30,6 +30,11 @@ import (
 //     files). The local gate records keep the tree exactly as tested and
 //     are never pushed.
 //
+// A push sends only the evidence the pushed cards reference (their RED
+// commits, verification records, fault origins and closing records), never
+// a whole namespace: a retained snapshot of a private branch stays private
+// until a card that names it is shared.
+//
 // Every shared ref is named by its content (a commit id or a patch hash),
 // so teammates never write the same name with different meanings and no
 // sync needs a merge. The one exception is a fault origin, named by its
@@ -71,11 +76,19 @@ type closing struct {
 // repository pinned where it finished.
 const sharedSince = "1.3.0"
 
-// pinnedBefore: the keel.toml at sha pins a release older than v.
+// pinnedBefore: the keel.toml at sha pins a release older than v, or no
+// release at all (keel was not there, or predates pinning). A dev pin
+// (a source build) is never older.
 func pinnedBefore(root, sha, v string) bool {
+	pin := pinAt(root, sha)
+	return pin == "" || releaseLess(pin, v)
+}
+
+// pinAt is the keel release keel.toml pins at sha ("" if none).
+func pinAt(root, sha string) string {
 	text, ok := gitShow(root, sha, configFile)
 	if !ok {
-		return false
+		return ""
 	}
 	var pin struct {
 		Keel struct {
@@ -83,9 +96,9 @@ func pinnedBefore(root, sha, v string) bool {
 		} `toml:"keel"`
 	}
 	if _, err := toml.Decode(text, &pin); err != nil {
-		return false
+		return ""
 	}
-	return releaseLess(pin.Keel.Version, v)
+	return pin.Keel.Version
 }
 
 // releaseLess compares X.Y.Z releases; anything else (a dev pin) is not less.
@@ -119,7 +132,11 @@ func releaseParts(v string) []int {
 // rev-list range such as "base..HEAD"), oldest first. A merge is compared
 // with its first parent, so a branch's closings are found on the branch,
 // and a merge that brings them in does not finish them again.
-func closingsIn(root string, cfg *Config, revs ...string) ([]closing, int, error) {
+//
+// floor is the release pinned where the range starts ("" for none): a
+// closing pinned below sharedSince is skipped only if it is not also below
+// floor, so a branch cannot dodge CI by downgrading its pin.
+func closingsIn(root string, cfg *Config, floor string, revs ...string) ([]closing, int, error) {
 	args := append([]string{"-c", "core.quotePath=false", "log", "--reverse", "--topo-order", "--format=@%H", "--name-only", "--no-renames", "--diff-merges=first-parent"}, revs...)
 	args = append(args, "--", cfg.Paths.Tasks)
 	out, ok := Git(root, args...)
@@ -138,7 +155,7 @@ func closingsIn(root string, cfg *Config, revs ...string) ([]closing, int, error
 		switch {
 		case strings.HasPrefix(l, "@"):
 			sha, at = l[1:], nil
-			old = pinnedBefore(root, sha, sharedSince)
+			old = pinnedBefore(root, sha, sharedSince) && (floor == "" || !pinnedBefore(root, sha, floor))
 		case strings.HasSuffix(l, ".md") && sha != "":
 			base := l[strings.LastIndex(l, "/")+1:]
 			if strings.HasPrefix(base, "TEMPLATE") || base == "README.md" || legacy[base] {
@@ -171,7 +188,10 @@ func closingsIn(root string, cfg *Config, revs ...string) ([]closing, int, error
 // the local gate record behind its receipt. It returns false (and why) when
 // there is nothing to publish: no receipt, the record is not on this
 // machine (a teammate closed the card), or the closing does not hold up.
-func publish(root string, cfg *Config, c closing) (bool, string) {
+//
+// trunk is what the remote's trunk was before this push: the closings are
+// measured from it, as CI will measure them.
+func publish(root string, cfg *Config, trunk string, c closing) (bool, string) {
 	last := lastOK(c.card)
 	if last == nil || !receiptTree.MatchString(last.Results) {
 		return false, "no bound receipt"
@@ -180,7 +200,7 @@ func publish(root string, cfg *Config, c closing) (bool, string) {
 	// Judged first, also when already published: a closing rewritten after
 	// it was published (amended, rebased with edits) no longer holds, and
 	// the pusher should hear it now rather than from CI.
-	at := atCommit(root, cfg, c.commit, "")
+	at := atCommit(root, cfg, c.commit, trunk)
 	if probs := at.judge(c.card); len(probs) > 0 {
 		return false, probs[0]
 	}
@@ -224,14 +244,14 @@ func publish(root string, cfg *Config, c closing) (bool, string) {
 
 // publishRange publishes the closings in revs and reports the ones that
 // could not be, so a pusher sees why CI will refuse them.
-func publishRange(root string, cfg *Config, w io.Writer, revs ...string) (int, error) {
-	cs, _, err := closingsIn(root, cfg, revs...)
+func publishRange(root string, cfg *Config, trunk string, w io.Writer, revs ...string) (int, error) {
+	cs, _, err := closingsIn(root, cfg, "", revs...)
 	if err != nil {
 		return 0, err
 	}
 	n := 0
 	for _, c := range cs {
-		ok, why := publish(root, cfg, c)
+		ok, why := publish(root, cfg, trunk, c)
 		if ok {
 			n++
 		} else if why != "" {
@@ -241,45 +261,143 @@ func publishRange(root string, cfg *Config, w io.Writer, revs ...string) (int, e
 	return n, nil
 }
 
-// transfer runs git fetch or push of the shared namespaces. Refs the other
-// side already has differently (a fault origin recorded twice) are
-// rejected one by one and left alone; transfer reports them, it does not
-// fail on them.
-func transfer(root string, cfg *Config, verb, remote string) (string, bool) {
-	args := []string{verb}
-	if verb == "push" {
-		args = append(args, "--no-verify") // no pre-push recursion
-	} else {
-		args = append(args, "--no-tags", "--no-write-fetch-head")
+// remoteTrunk is the remote's trunk as last fetched, else the local one.
+func remoteTrunk(root string, cfg *Config, remote string) string {
+	ref := "refs/remotes/" + remote + "/" + cfg.Guard.Base
+	if _, ok := Git(root, "rev-parse", "--verify", "--quiet", ref); ok {
+		return ref
 	}
-	args = append(args, remote)
-	args = append(args, refspecs(sharedPrefixes(cfg))...)
+	return cfg.Guard.Base
+}
+
+// evidenceFor lists the shared refs the cards at revs reference: the
+// retained commits their RED lines name, the verification records written
+// for them, their faults' origins, and the closing records of their
+// receipts.
+func evidenceFor(root string, cfg *Config, revs []string) []string {
+	cards := map[string]*Card{}
+	for _, rev := range revs {
+		out, _ := Git(root, "-c", "core.quotePath=false", "ls-tree", "-r", "--name-only", rev, "--", cfg.Paths.Tasks)
+		for _, p := range lines(out) {
+			if !strings.HasSuffix(p, ".md") || cards[rev+":"+p] != nil {
+				continue
+			}
+			if text, ok := gitShow(root, rev, p); ok {
+				cards[rev+":"+p] = ParseCard(text, p)
+			}
+		}
+	}
+	have := map[string]bool{}
+	for _, prefix := range sharedPrefixes(cfg) {
+		out, _ := Git(root, "for-each-ref", "--format=%(refname)", prefix)
+		for _, r := range lines(out) {
+			have[r] = true
+		}
+	}
+	set := map[string]bool{}
+	add := func(ref string) {
+		if have[ref] {
+			set[ref] = true
+		}
+	}
+	rels, receipts := map[string]bool{}, map[string]bool{}
+	for _, c := range cards {
+		rels[c.Rel] = true
+		for _, red := range c.Reds {
+			if sha, ok := ResolveCommit(root, red.Revision); ok {
+				for _, prefix := range sharedPrefixes(cfg) {
+					add(prefix + sha)
+				}
+			}
+		}
+		for _, inj := range c.Injects {
+			add(faultRefPrefix + faultKey(inj))
+		}
+		for _, g := range c.Gates {
+			receipts["GATE: "+g.Rev+" "+g.Verdict+g.Results] = true
+		}
+	}
+	for _, prefix := range []string{verifiedRefPrefix, closedRefPrefix} {
+		out, _ := Git(root, "for-each-ref", "--format=%(refname)%00%(contents)%00", prefix)
+		for _, chunk := range strings.Split(out, "\x00\n") {
+			ref, body, _ := strings.Cut(strings.TrimPrefix(chunk, "\n"), "\x00")
+			var card string
+			hit := false
+			for _, l := range lines(strings.TrimSuffix(body, "\x00")) {
+				l = strings.TrimSpace(l)
+				if c, ok := strings.CutPrefix(l, "card: "); ok {
+					card = c
+				}
+				if receipts[l] {
+					hit = true
+				}
+			}
+			if rels[card] && (prefix == verifiedRefPrefix || hit) {
+				add(ref)
+			}
+		}
+	}
+	out := make([]string, 0, len(set))
+	for r := range set {
+		out = append(out, r)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// fetchEvidence fetches every shared namespace: what others prove is never
+// private to this machine. Refs that differ here (a fault origin recorded
+// twice) are left as they are.
+func fetchEvidence(root string, cfg *Config, remote string) (string, bool) {
+	args := append([]string{"fetch", "--no-tags", "--no-write-fetch-head", remote}, refspecs(sharedPrefixes(cfg))...)
+	return gitTransfer(root, args)
+}
+
+// pushEvidence pushes the given refs (in batches, to stay under argument
+// limits).
+func pushEvidence(root, remote string, refs []string) (string, bool) {
+	var notes []string
+	for len(refs) > 0 {
+		n := min(len(refs), 200)
+		args := []string{"push", "--no-verify", remote} // --no-verify: no pre-push recursion
+		for _, r := range refs[:n] {
+			args = append(args, r+":"+r) // no `+`: shared refs never move
+		}
+		refs = refs[n:]
+		note, ok := gitTransfer(root, args)
+		if !ok {
+			return note, false
+		}
+		if note != "" {
+			notes = append(notes, note)
+		}
+	}
+	return strings.Join(notes, "; "), true
+}
+
+// gitTransfer runs a fetch or push. A ref the other side has differently
+// is rejected on its own and reported; a refusal by the host (a hook, a
+// permission) is a failure, so nobody believes evidence was shared that
+// was not.
+func gitTransfer(root string, args []string) (string, bool) {
 	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	_, out, ok := GitIn(root, "", env, args...)
 	if ok {
 		return "", true
 	}
-	var rejected, other []string
+	differ := 0
 	for _, l := range lines(out) {
-		if strings.Contains(l, "[rejected]") || strings.Contains(l, "(would clobber") || strings.Contains(l, "! [") {
-			rejected = append(rejected, strings.TrimSpace(l))
-		} else if strings.TrimSpace(l) != "" {
-			other = append(other, strings.TrimSpace(l))
+		switch {
+		case strings.Contains(l, "[remote rejected]") || strings.Contains(l, "declined") || strings.HasPrefix(strings.TrimSpace(l), "fatal:"):
+			return tail(out, 3), false
+		case strings.Contains(l, "[rejected]"):
+			differ++
 		}
 	}
-	if len(rejected) > 0 && !failedOutright(other) {
-		return fmt.Sprintf("%d ref(s) differ on %s and were left as they are", len(rejected), remote), true
+	if differ > 0 {
+		return fmt.Sprintf("%d ref(s) differ on the remote and were left as they are", differ), true
 	}
 	return tail(out, 3), false
-}
-
-func failedOutright(ls []string) bool {
-	for _, l := range ls {
-		if strings.HasPrefix(l, "fatal:") || strings.Contains(l, "Could not read") || strings.Contains(l, "Permission denied") || strings.Contains(l, "denied") {
-			return true
-		}
-	}
-	return false
 }
 
 type syncOpts struct {
@@ -288,7 +406,8 @@ type syncOpts struct {
 }
 
 // Sync fetches the shared evidence from the remote, publishes the closings
-// of this branch (since it left trunk) and pushes the shared evidence.
+// of this branch (since it left the remote's trunk) and pushes the evidence
+// the cards at HEAD reference.
 func Sync(root string, cfg *Config, o syncOpts, w io.Writer) error {
 	remote := orStr(o.remote, cfg.Sync.Remote)
 	if !o.push && !o.pull {
@@ -296,7 +415,7 @@ func Sync(root string, cfg *Config, o syncOpts, w io.Writer) error {
 	}
 	var notes []string
 	if o.pull {
-		note, ok := transfer(root, cfg, "fetch", remote)
+		note, ok := fetchEvidence(root, cfg, remote)
 		if !ok {
 			return failf("keel sync: cannot fetch evidence from %s:\n%s", remote, note)
 		}
@@ -304,19 +423,21 @@ func Sync(root string, cfg *Config, o syncOpts, w io.Writer) error {
 			notes = append(notes, note)
 		}
 	}
-	published := 0
+	published, pushed := 0, 0
 	if o.push {
-		base := mergeBaseOf(root, cfg.Guard.Base, "HEAD")
+		trunk := remoteTrunk(root, cfg, remote)
 		revs := []string{"HEAD"}
-		if base != "" {
+		if base := mergeBaseOf(root, trunk, "HEAD"); base != "" {
 			revs = []string{base + "..HEAD"}
 		}
-		n, err := publishRange(root, cfg, w, revs...)
+		n, err := publishRange(root, cfg, trunk, w, revs...)
 		if err != nil {
 			return err
 		}
 		published = n
-		note, ok := transfer(root, cfg, "push", remote)
+		refs := evidenceFor(root, cfg, []string{"HEAD"})
+		pushed = len(refs)
+		note, ok := pushEvidence(root, remote, refs)
 		if !ok {
 			return failf("keel sync: cannot push evidence to %s (a host may need permission to create refs under refs/keel/):\n%s", remote, note)
 		}
@@ -324,13 +445,7 @@ func Sync(root string, cfg *Config, o syncOpts, w io.Writer) error {
 			notes = append(notes, note)
 		}
 	}
-	counts := []string{}
-	for _, p := range sharedPrefixes(cfg) {
-		out, _ := Git(root, "for-each-ref", "--format=x", p)
-		counts = append(counts, fmt.Sprintf("%s %d", strings.TrimSuffix(strings.TrimPrefix(p, "refs/keel/"), "/"), len(lines(out))))
-	}
-	sort.Strings(counts)
-	fmt.Fprintf(w, "sync: %s; %d closing(s) published; local evidence: %s\n", remote, published, strings.Join(counts, ", "))
+	fmt.Fprintf(w, "sync: %s; %d closing(s) published; %d evidence ref(s) for the cards at HEAD pushed\n", remote, published, pushed)
 	for _, n := range notes {
 		fmt.Fprintln(w, "      "+n)
 	}
@@ -338,38 +453,40 @@ func Sync(root string, cfg *Config, o syncOpts, w io.Writer) error {
 }
 
 // PrePush is the pre-push hook: publish the closings being pushed and push
-// the shared evidence beside them. It never blocks the push; at worst it
-// says, in one line, what CI will be missing.
+// the evidence the pushed cards reference. It never blocks the push; at
+// worst it says, in one line, what CI will be missing.
 func PrePush(root string, cfg *Config, remote string, stdin io.Reader, w io.Writer) {
 	if cfg.Sync.Auto != nil && !*cfg.Sync.Auto || os.Getenv("KEEL_SYNC") == "0" {
 		return
 	}
 	b, _ := io.ReadAll(stdin)
-	var revs []string
+	var tips []string
 	for _, l := range lines(string(b)) {
 		f := strings.Fields(l) // <local ref> <local sha> <remote ref> <remote sha>
 		if len(f) != 4 || strings.Trim(f[1], "0") == "" || !strings.HasPrefix(f[0], "refs/heads/") {
 			continue // a delete, or not a branch
 		}
-		revs = append(revs, f[1])
+		tips = append(tips, f[1])
 	}
-	if len(revs) == 0 {
+	if len(tips) == 0 {
 		return
 	}
+	trunk := remoteTrunk(root, cfg, remote)
 	// What the remote does not have yet. --remotes is only the remote's
 	// last known state: anything already there is skipped at publish time.
 	// A push to a bare URL has no such state; stop where the branch left
 	// trunk instead of walking all of history.
+	revs := append([]string{}, tips...)
 	if out, _ := Git(root, "for-each-ref", "--count=1", "refs/remotes/"+remote+"/"); out != "" {
 		revs = append(revs, "--not", "--remotes="+remote)
-	} else if mb := mergeBaseOf(root, cfg.Guard.Base, "HEAD"); mb != "" {
+	} else if mb := mergeBaseOf(root, trunk, "HEAD"); mb != "" {
 		revs = append(revs, "--not", mb)
 	}
-	if _, err := publishRange(root, cfg, w, revs...); err != nil {
+	if _, err := publishRange(root, cfg, trunk, w, revs...); err != nil {
 		fmt.Fprintf(w, "keel: evidence not pushed: %v\n", err)
 		return
 	}
-	if note, ok := transfer(root, cfg, "push", remote); !ok {
+	if note, ok := pushEvidence(root, remote, evidenceFor(root, cfg, tips)); !ok {
 		fmt.Fprintf(w, "keel: evidence not pushed to %s (run `keel sync` later): %s\n", remote, strings.ReplaceAll(note, "\n", " "))
 	}
 }

@@ -144,7 +144,7 @@ version = "1.2.0"             # 必填：钉住的 keel 版本
 
 [gate]
 unbound = ["**/*.md"]         # 回执不绑定的路径（默认：测试路径以外的 markdown）
-exact_tree = false            # true：收尾的树必须恰好是 gate 测过的树（见「团队与多 worktree」）
+exact_tree = false            # true：分支 rebase 后也要求收尾的树恰好是 gate 测过的树（见「团队与多 worktree」）
 
 [sync]
 remote = "origin"             # sync、ci 与 pre-push 交换证据的远端
@@ -240,7 +240,7 @@ command = ["cargo", "mutants", "--in-diff", "{diff}"]   # {diff} 为本分支 di
 
 keel 的证据都是 `refs/keel/` 下的 ref。git 默认只推送和拉取分支与标签，所以以前队友的 clone 和 CI 什么都看不到，收尾只在作者本机的 hook 里判定过一次。
 
-- **共享什么。** `keel sync` 和 pre-push hook 交换四类 ref：验证记录（`verified/`，空树加上证明了的声明）、保留的 RED commit、故障的来源 commit（`fault/`），以及**收尾记录**（`closed/`，每张推送出去的收尾一条）。收尾记录是被测的树去掉 gate 运行时恰好未被跟踪的文件（构建产物、草稿），所以推出去的都是项目历史里本来就有的内容。本机的 gate 记录（`gate/`）保留原样的被测树，从不推送。
+- **共享什么。** fetch 取回四类 ref 的全部；push 只推**被推送的卡引用到的**那些（它们 `RED:` 指向的 commit、验证记录、故障来源、回执的收尾记录），所以别的、尚未推送的分支上保留的快照不会跟着出去。四类 ref 是：验证记录（`verified/`，空树加上证明了的声明）、保留的 RED commit、故障的来源 commit（`fault/`），以及**收尾记录**（`closed/`，每张推送出去的收尾一条）。收尾记录是被测的树去掉 gate 运行时恰好未被跟踪的文件（构建产物、草稿），所以推出去的都是项目历史里本来就有的内容。本机的 gate 记录（`gate/`）保留原样的被测树，从不推送。
 - **为什么不改默认 refspec。** 那样每次普通的 fetch 都要列出所有证据 ref。共享的 ref 都按内容命名（commit id 或补丁哈希），队友之间不会写出同名不同义的 ref，也就不需要合并；同一个故障在两台机器上首次应用于不同提交时，先到的那条保留，另一条只提示、不覆盖。
 - **托管平台。** GitHub 和 Gitea（自 go-gitea/gitea#16705 起）接受任意 `refs/*`；Gerrit 需要管理员在 `refs/keel/*` 上授予 Create Reference；GitLab 与自建服务器要先试推一次（`keel sync`）。推不上去时 pre-push 只提示一行，不阻止推送。从 fork 发起的 PR 推不了上游的 ref，这时在 CI 里直接跑 `keel gate`。
 - **CI。** 例如 GitHub Actions：`actions/checkout` 用 `fetch-depth: 0`（`keel ci` 拒绝浅克隆：冻结点和 RED commit 都在历史里），然后 `keel ci --base origin/main`（推到主干时用 `--base ${{ github.event.before }}`）：
@@ -253,7 +253,7 @@ keel 的证据都是 `refs/keel/` 下的 ref。git 默认只推送和拉取分�
   ```
 
   PR 的合并 ref 上跑也可以：合并提交本身不会让卡重新收尾。服务端的记录谁都能推，它证明的是「有人跑过」，不是「CI 跑过」；要后者，就在 CI 里另跑项目自己的测试。
-- **rebase 之后。** rebase 和 squash 都不跑 pre-commit，收尾的树也就不再是被测的树。默认判定**补丁等价**：分支自离开主干起的改动，和 gate 测过的改动 patch-id 相同（`git cherry` 认 rebase 过的提交也用这个办法），回执就仍然成立；解决过冲突、或者主干改到了离你的改动三行以内，补丁就不同，需要重跑 gate。另一个会话在你跑完 gate 后往主干提交了不相干的东西，也按这个规则通过。要求逐字相同就设 `[gate] exact_tree = true`。
+- **rebase 之后。** rebase 和 squash 都不跑 pre-commit，收尾的树也就不再是被测的树。默认判定**改动等价**：分支自离开主干起的 diff，去掉行号和 blob id 之后与 gate 测过的完全相同（`git cherry` 认 rebase 过的提交也是这个思路；空白照算，缩进在 Python、YAML、Makefile 里就是代码），回执就仍然成立。解决过冲突、改过代码、或者主干改到了离你的改动三行以内，改动就不同，需要重跑 gate。**直接在主干上收尾的卡**不适用这一条，仍要求树逐字相同：在主干上，「别人往主干提交了」和「自己又提交了没测过的代码」分不出来。要求处处逐字相同就设 `[gate] exact_tree = true`。CI 以 `--base` 那个提交作为主干：分支合并之后，它的提交也在主干分支上了。
 - **交接。** 会话交接写在卡的 `## 交接`（只留最新一条），不写进所有分支都在顶部追加的 `docs/PROGRESS.md`。卡是 markdown，改它不会让回执过期。`keel init` 的 `.gitattributes` 给 `docs/PROGRESS.md` 设了 `merge=union`；已有项目要用，自己加这一行。
 - **决策编号。** 新决策用短 slug 当编号（`ref-sync`），只要求唯一；两条分支各加一条不会撞号。已有的数字编号不动，仍须递增。
 - **worktree。** 一个 agent 一个 worktree 一个分支；主 checkout 只用来合并。`keel status` 会提示和别的 worktree 改到同一批文件。缓存与依赖由各个项目自己的工具管理，keel 不在 worktree 之间共享它们：不同的锁文件共用一份依赖会装错，cargo 共用 target 目录会互相加锁。合并且干净的 worktree 由 `keel status --worktrees` 列出，删除由人来做。

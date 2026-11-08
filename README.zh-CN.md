@@ -59,8 +59,8 @@ keel new feat skeleton
 | `gate --record <卡>` | 「全部检查通过」：直接读每一步的退出码，只统计真正执行了的测试（执行 0 个就算失败），并列出失败的测试名。步骤可以单独重跑失败的测试（`retries`）：单独跑每次都通过的算偶发，名字写进回执；单独跑也失败的是真失败。`--record` 还会从开卡提交起检查有没有弱化测试，并且只记录通过的 gate：被测的树提交到 `refs/keel/gate/` 下，回执里写明这棵树。卡只能用「树就是当前要关闭的树」的回执来关闭，所以手写的回执、过期的回执都不算；gate 之后才写的收尾说明不会让回执过期。卡只在收尾的那次提交（进入 awaiting-author 或 done）上判定一次，所以合并分支不会重判分支上已经关闭的卡。和别的会话共用工作树时，`--staged` 在临时 worktree 里测恰好是已暂存的那棵树。 |
 | `replay [--since REV]` | 「测试仍然抓得住曾经抓住的每个故障」：把每张卡的故障补丁重新打到 HEAD 上，必须红；抓不住的就失败。 |
 | `audit-red` | 每条声明（存量卡里的也算）指向的 commit 都还在，并且已钉在 `refs/keel/red/` 下。 |
-| `ci [--base REV]` | 「进了分支的东西都被证明过，无论是谁推的」：托管平台上的合并、squash、rebase 和 `--no-verify` 都不跑 hook，所以 CI 把 REV..HEAD 里每张收尾的卡，用和 hook 相同的规则，在它收尾的提交上判定一次，依据是 `keel sync` 共享出来的证据。分支 rebase 到更新的主干后，只要它自己的改动与测过的补丁等价（判定方式同 `git cherry`），回执仍然成立；解决过冲突或改过代码就要重跑 gate。不重跑测试。 |
-| `sync` | 证据是 git ref，git 默认不推也不拉。`sync`（以及从不阻止推送的 pre-push hook）交换可以公开的几类：验证记录、保留的 RED commit、故障来源，以及每张收尾的卡一条收尾记录。收尾记录是被测的树去掉 gate 运行时恰好未被跟踪的文件，所以项目历史以外的内容不会离开本机。共享的 ref 按内容命名，队友之间不需要合并。 |
+| `ci [--base REV]` | 「进了分支的东西都被证明过，无论是谁推的」：托管平台上的合并、squash、rebase 和 `--no-verify` 都不跑 hook，所以 CI 把 REV..HEAD 里每张收尾的卡，用和 hook 相同的规则，在它收尾的提交上判定一次，依据是 `keel sync` 共享出来的证据。分支 rebase 到更新的主干后，只要它自己的 diff 除了行号以外与测过的完全相同（思路同 `git cherry`，但空白照算），回执仍然成立；解决过冲突或改过任何代码就要重跑 gate；直接在主干上收尾的卡仍要求恰好是测过的树。不重跑测试。 |
+| `sync` | 证据是 git ref，git 默认不推也不拉。`sync`（以及从不阻止推送的 pre-push hook）交换可以公开的几类：验证记录、保留的 RED commit、故障来源，以及每张收尾的卡一条收尾记录；push 只推被推送的卡引用到的那些。收尾记录是被测的树去掉 gate 运行时恰好未被跟踪的文件，所以项目历史以外的内容不会离开本机。共享的 ref 按内容命名，队友之间不需要合并。 |
 | `status [--worktrees]` | 进行中的卡各自的交接（写在卡里，而不是所有分支都在追加的日志里）；别的 worktree 也在改的文件；`--worktrees` 列出每个 worktree，并标出已合并且干净的。从不删除任何东西。 |
 | `lint`、`check-docs`、`check-boundaries` | 卡的结构与证据；文档预算、链接、地图里的过期路径、决策编号唯一、注册表、词表；正则级的架构边界。 |
 
@@ -73,7 +73,7 @@ keel 认的是**测试的输出格式，而不是具体工具**：能用结构�
 | [lefthook](https://github.com/evilmartians/lefthook)、[prek](https://github.com/j178/prek) | 跨语言的开发工具做成一个不依赖运行时的静态二进制。prek 正是为了摆脱 pre-commit 的 Python 依赖而重写的，和 keel 放弃 Python 是同一个理由。 |
 | [mise](https://mise.jdx.dev/dev-tools/backends/github.html) / [aqua](https://aquaproj.github.io/docs/) | 每个仓库钉住工具版本，从 GitHub Release 安装；产物命名为 `<名>_<版本>_<os>_<arch>.tar.gz`。 |
 | [git-appraise](https://github.com/google/git-appraise)、[beads](https://github.com/steveyegge/beads) | 存在 git ref 里的数据用显式命令交换，不改远端的默认 refspec。 |
-| `git cherry` / `git patch-id` | rebase 过的改动按 diff 的 patch id 认，而不是按提交或树。 |
+| `git cherry` / `git patch-id` | rebase 过的改动按去掉行号的 diff 认，而不是按提交或树（keel 另外把 patch-id 忽略的空白也算进去）。 |
 | [towncrier](https://github.com/twisted/towncrier)、GitLab 的 [changelog 方案](https://about.gitlab.com/blog/solving-gitlabs-changelog-conflict-crisis/) | 所有分支都在追加的文件几乎每次合并都冲突：每个改动有自己的位置（keel 里就是卡）。 |
 | [log4brains](https://github.com/thomvaill/log4brains)、[MADR#28](https://github.com/adr/madr/issues/28) | 递增的决策编号会在分支之间撞号；编号用 slug，只检查唯一。 |
 | [git-test](https://github.com/mhagger/git-test) | 测试结果按被测的树而不是按 commit 记录，并存放在仓库里。 |

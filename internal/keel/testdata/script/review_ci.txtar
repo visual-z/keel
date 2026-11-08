@@ -1,0 +1,96 @@
+# CI on rewritten and merged branches.
+mkdir proj
+cd proj
+repo
+exec keel adopt
+exec sh -c 'echo map > AGENTS.md && echo keep > extra.txt'
+commit 'chore: adopt keel'
+exec git init -q --bare -b main $WORK/remote.git
+exec git remote add origin $WORK/remote.git
+exec git push -q origin main
+
+# A tested commit dropped from the branch after the closing was published:
+# the published tree has src.txt, the closing does not. Not junk: stale.
+exec git checkout -q -b drop
+cp $WORK/chore.md docs/tasks/chore-a.md
+commit 'docs(tasks): open chore-a'
+exec sh -c 'echo needed > src.txt'
+commit 'feat: add src'
+exec sh -c 'sed -i.bak "s/status: doing/status: done/" docs/tasks/chore-a.md && rm docs/tasks/chore-a.md.bak'
+exec keel gate --record docs/tasks/chore-a.md
+exec git add docs/tasks/chore-a.md
+exec git commit -q -m 'chore: close chore-a'
+exec git push -q origin drop
+exec sh -c 'GIT_SEQUENCE_EDITOR="sed -i.bak /add.src/d" git rebase -q -i main'
+exec git push -q -f origin drop
+cd $WORK
+exec git clone -q --no-local remote.git clone
+cd clone
+exec git checkout -q drop
+! exec keel ci
+stdout 'stale: src.txt changed after the gate ran'
+
+# Rebased onto a trunk that changed a file the branch does not touch, then
+# merged: CI on the trunk push (--base: trunk before the push) accepts it.
+cd $WORK/proj
+exec git checkout -q -b feat main
+cp $WORK/chore.md docs/tasks/chore-b.md
+exec sh -c 'echo f > feat.txt'
+commit 'docs(tasks): open chore-b'
+exec sh -c 'sed -i.bak "s/status: doing/status: done/" docs/tasks/chore-b.md && rm docs/tasks/chore-b.md.bak'
+exec keel gate --record docs/tasks/chore-b.md
+exec git add docs/tasks/chore-b.md
+exec git commit -q -m 'chore: close chore-b'
+exec git checkout -q main
+exec sh -c 'echo changed > extra.txt'
+commit 'chore: trunk edits extra'
+exec git push -q origin main
+exec git checkout -q feat
+exec git rebase -q main
+exec git push -q origin feat
+! stderr 'not published'
+exec git checkout -q main
+gitsha BEFORE main
+exec git merge -q --no-ff --no-verify -m 'merge feat' feat
+exec git push -q origin main
+cd $WORK/clone
+exec git fetch -q origin
+exec git checkout -q -B main origin/main
+exec keel ci --base $BEFORE
+stdout 'ci: 1 closing\(s\) since [0-9a-f]+, 0 with problems'
+
+# After a rebase, a whitespace-only edit is still an edit: indentation is
+# code in Python, YAML and Makefiles.
+cd $WORK/proj
+exec git checkout -q -b ws main
+cp $WORK/chore.md docs/tasks/chore-c.md
+exec sh -c 'printf "if x:\n    y()\n" > code.py'
+commit 'docs(tasks): open chore-c'
+exec sh -c 'sed -i.bak "s/status: doing/status: done/" docs/tasks/chore-c.md && rm docs/tasks/chore-c.md.bak'
+exec keel gate --record docs/tasks/chore-c.md
+exec git stash -q
+exec git checkout -q main
+exec sh -c 'echo more > more.txt'
+commit 'chore: trunk moves'
+exec git checkout -q ws
+exec git rebase -q main
+exec git stash pop -q
+exec sh -c 'printf "if x:\n  y()\n" > code.py'
+exec git add code.py docs/tasks/chore-c.md
+! exec git commit -q -m 'chore: close chore-c'
+stderr 'stale: code.py changed after the gate ran'
+
+-- chore.md --
+---
+type: chore
+status: doing
+weight: light
+created: 2026-01-01
+---
+## 问题
+x
+## 完成定义
+- **D1** x
+  - 检：test `adds_two`
+## 证据
+RED: none — process only
