@@ -4,6 +4,7 @@
 //
 //	go run ./internal/selfmut            # every mutant
 //	go run ./internal/selfmut -anchors   # only check that each anchor is unique
+//	go run ./internal/selfmut -run 'pins|refusal'   # only the mutants whose name matches
 //
 // Add a mutant here whenever you add or change a check in internal/keel.
 package main
@@ -14,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -107,8 +109,8 @@ var mutants = []mutant{
 	{"receipt without a record accepted", "closing.go", "\trec, ok := findRecord(at.root, line)\n\tif !ok {", "\trec, ok := findRecord(at.root, line)\n\tif !ok && false {"},
 	{"stale receipt accepted", "closing.go", "\tif now == rec.tree {\n\t\treturn nil", "\tif true {\n\t\treturn nil"},
 	{"untreed receipt accepted", "closing.go", "\tif !receiptTree.MatchString(last.Results) {", "\tif false {"},
-	{"tracked deletion ignored", "closing.go", "if f[0] == \"D\" && !rec.published && !trackedAt(at.root, parent, f[1]) && !trackedAt(at.root, rec.parent, f[1]) {", "if f[0] == \"D\" {"},
-	{"untracked leftovers stale", "closing.go", "if f[0] == \"D\" && !rec.published && !trackedAt(at.root, parent, f[1]) && !trackedAt(at.root, rec.parent, f[1]) {", "if false {"},
+	{"tracked deletion ignored", "closing.go", "if f[0] == \"D\" && !rec.published && !trackedAt(at.root, parent, f[1]) && !trackedAt(at.root, rec.parent, f[1]) {", "if f[0] == \"D\" && parent == parent {"},
+	{"untracked leftovers stale", "closing.go", "if f[0] == \"D\" && !rec.published && !trackedAt(at.root, parent, f[1]) && !trackedAt(at.root, rec.parent, f[1]) {", "if false && parent == \"\" {"},
 	// closing: judged once, where a card finishes
 	{"clean merge re-judges the branch's cards", "record.go", "\t\tif sha, ok := strings.CutPrefix(k, \"GITHEAD_\"); ok && hexRev.MatchString(sha) {", "\t\tif sha, ok := strings.CutPrefix(k, \"GITHEAD_\"); false && ok && hexRev.MatchString(sha) {"},
 	{"conflicted merge re-judges the branch's cards", "record.go", "\t\tfor _, l := range lines(readFile(p)) {", "\t\tfor _, l := range lines(readFile(p))[:0] {"},
@@ -122,10 +124,10 @@ var mutants = []mutant{
 	{"left-out files reported as changed", "closing.go", "\t\tif at.staged {", "\t\tif false {"},
 	// sharing evidence, judging pushed branches
 	{"rebased change not compared", "closing.go", "\tif nowBase == \"\" || recBase == \"\" || nowBase == recBase {\n\t\treturn \"\", \"\", false", "\tif true {\n\t\treturn \"\", \"\", false"},
-	{"any rebased change accepted", "closing.go", "\treturn changeID(at.root, at.cfg, nowBase, now) == recPatch", "\treturn recPatch != \"\""},
+	{"any rebased change accepted", "closing.go", "\treturn changeID(at.root, at.cfg, nowBase, now) == recPatch", "\treturn recPatch != \"\" || nowBase == \"\""},
 	{"exact_tree ignored", "closing.go", "\tif at.cfg.Gate.ExactTree {\n\t\treturn false\n\t}\n\trecBase, nowBase, ok", "\tif false {\n\t\treturn false\n\t}\n\trecBase, nowBase, ok"},
 	{"untracked files published", "publish.go", "\tclean, err := treeWithout(root, rec.tree, junk)", "\tclean, err := rec.tree, error(nil)\n\t_ = junk"},
-	{"gate records pushed", "publish.go", "\tset := []string{closedRefPrefix,", "\tset := []string{gateRefPrefix, closedRefPrefix,"},
+	{"other cards' evidence pushed", "publish.go", "\t\t\tif rels[card] && (prefix == verifiedRefPrefix || hit) {", "\t\t\tif true || rels[card] && hit {"},
 	{"pre-push publishes nothing", "publish.go", "\tif _, err := publishRange(root, cfg, trunk, w, revs...); err != nil {\n\t\tfmt.Fprintf(w, \"keel: evidence not pushed", "\tif err := error(nil); err != nil {\n\t\tfmt.Fprintf(w, \"keel: evidence not pushed"},
 	{"rewritten closing not reported", "publish.go", "\tif probs := at.judge(c.card); len(probs) > 0 {\n\t\treturn false, probs[0]", "\tif probs := at.judge(c.card); false {\n\t\treturn false, probs[0]"},
 	{"worktree overlap ignored", "worktrees.go", "if b.files[p] && !strings.HasPrefix(p, \".keel/\")", "if false && b.files[p] && !strings.HasPrefix(p, \".keel/\")"},
@@ -136,11 +138,11 @@ var mutants = []mutant{
 	{"merged closing measured from current trunk", "ci.go", "\t\tat := atCommit(root, cfg, c.commit, base)", "\t\tat := atCommit(root, cfg, c.commit, \"\")"},
 	{"published records shed paths as junk", "closing.go", "!rec.published && !trackedAt(at.root, parent, f[1])", "!trackedAt(at.root, parent, f[1])"},
 	{"whitespace ignored in changes", "closing.go", "\t\th.Write([]byte(l))", "\t\th.Write([]byte(strings.Join(strings.Fields(l), \"\")))"},
-	{"host refusal reported as success", "publish.go", "\t\tcase strings.Contains(l, \"[remote rejected]\") || strings.Contains(l, \"declined\")", "\t\tcase strings.HasPrefix(l, \"\\x00\")"},
+	{"host refusal reported as success", "publish.go", "\t\tcase strings.HasPrefix(t, \"! [\") || strings.HasPrefix(t, \"fatal:\"):", "\t\tcase strings.HasPrefix(t, \"fatal:\"):"},
 	{"push sends whole namespaces", "publish.go", "\tif have[ref] {\n\t\t\tset[ref] = true", "\tfor r := range have {\n\t\t\tset[r] = true"},
 	{"downgraded pin skips ci", "publish.go", "&& (floor == \"\" || !pinnedBefore(root, sha, floor))", ""},
-	{"old pins re-judged", "publish.go", "\t\t\t\tif old {\n\t\t\t\t\tolder++", "\t\t\t\tif false {\n\t\t\t\t\tolder++"},
-	{"current pins skipped", "publish.go", "\treturn pin == \"\" || releaseLess(pin, v)", "\treturn true"},
+	{"old pins re-judged", "publish.go", "\t\t\t\tif old {\n\t\t\t\t\tolder++", "\t\t\t\tif old && false {\n\t\t\t\t\tolder++"},
+	{"current pins skipped", "publish.go", "\treturn pin == \"\" || releaseLess(pin, v)", "\treturn pin == pin"},
 	{"ci skips closings", "ci.go", "\t\tprobs := at.judge(c.card)", "\t\tprobs := []string(nil)\n\t\t_ = at"},
 	// gate: preflight, staged
 	{"preflight not first", "gate.go", "\treturn append(first, rest...)", "\t_ = first\n\t_ = rest\n\tout := make([]int, len(steps))\n\tfor i := range out {\n\t\tout[i] = i\n\t}\n\treturn out"},
@@ -161,7 +163,7 @@ var mutants = []mutant{
 	{"tiered steps run by default", "gate.go", "\t\tif step.Tier != \"\" && step.Tier != o.tier {", "\t\tif false {"},
 	{"card tier not required", "gate.go", "\t\tif missing := missingTiers(cfg, card, o.tier); len(missing) > 0 {", "\t\tif missing := missingTiers(cfg, card, o.tier); false {\n\t\t\t_ = missing"},
 	{"any step may claim base", "card.go", "\t\tif m[2] == \"0\" || (m[3] != \"\" && rule.External[m[1]]) {", "\t\tif m[2] == \"0\" || m[3] != \"\" {"},
-	{"external failure always excused", "gate.go", "\t\t\tif base != 0 {", "\t\t\tif true {"},
+	{"external failure always excused", "gate.go", "\t\t\tif base != 0 {", "\t\t\tif true || rels[card] && hit {"},
 	// faults, dependencies, docs, toolchain
 	{"fault merge conflict ignored", "fault.go", "\tif !ok {\n\t\tconflicts := lines(out)[1:]", "\tif false {\n\t\tconflicts := lines(out)[1:]"},
 	{"decayed fault passes replay", "fault.go", "\tif decayed > 0 || (o.strict && skipped+abnormal > 0) {", "\tif o.strict && skipped+abnormal > 0 {"},
@@ -178,12 +180,27 @@ var mutants = []mutant{
 func main() {
 	repo, _ := os.Getwd()
 	anchorsOnly := false
-	for _, a := range os.Args[1:] {
-		if a == "-anchors" {
+	var only *regexp.Regexp
+	args := os.Args[1:]
+	for i := 0; i < len(args); i++ {
+		switch a := args[i]; {
+		case a == "-anchors":
 			anchorsOnly = true
-		} else {
+		case a == "-run" && i+1 < len(args):
+			i++
+			only = regexp.MustCompile(args[i])
+		default:
 			repo = a
 		}
+	}
+	if only != nil {
+		var picked []mutant
+		for _, m := range mutants {
+			if only.MatchString(m.name) {
+				picked = append(picked, m)
+			}
+		}
+		mutants = picked
 	}
 	if anchorsOnly {
 		bad := 0

@@ -599,3 +599,19 @@ func TestBulkHistoryReadsAgreeWithPerFileGit(t *testing.T) {
 		}
 	}
 }
+
+// A transfer that only met refs the remote has differently is fine; any
+// refusal by the host fails it, also mixed with such rejections.
+func TestATransferFailsWhenTheHostRefusesAnyRef(t *testing.T) {
+	differ := "To remote\n ! [rejected]        refs/keel/fault/a -> refs/keel/fault/a (fetch first)\nerror: failed to push some refs"
+	if note, ok := transferOutcome(differ); !ok || !strings.Contains(note, "1 ref(s) differ") {
+		t.Fatalf("a differing ref alone is not a failure: %q %v", note, ok)
+	}
+	mixed := differ + "\n ! [remote rejected] refs/keel/closed/b -> refs/keel/closed/b (pre-receive hook declined)"
+	if _, ok := transferOutcome(mixed); ok {
+		t.Fatal("a host refusal must fail the transfer even beside a differing ref")
+	}
+	if _, ok := transferOutcome("fatal: could not read from remote repository"); ok {
+		t.Fatal("an unreachable remote must fail the transfer")
+	}
+}

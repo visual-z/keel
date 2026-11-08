@@ -375,23 +375,30 @@ func pushEvidence(root, remote string, refs []string) (string, bool) {
 	return strings.Join(notes, "; "), true
 }
 
-// gitTransfer runs a fetch or push. A ref the other side has differently
-// is rejected on its own and reported; a refusal by the host (a hook, a
-// permission) is a failure, so nobody believes evidence was shared that
-// was not.
+// gitTransfer runs a fetch or push.
 func gitTransfer(root string, args []string) (string, bool) {
 	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	_, out, ok := GitIn(root, "", env, args...)
 	if ok {
 		return "", true
 	}
+	return transferOutcome(out)
+}
+
+// transferOutcome reads a failed fetch or push. A ref the other side has
+// differently is rejected on its own (` ! [rejected]`) and only reported;
+// anything else (a host's hook or permission refusing a ref, a network
+// error) is a failure, also when it comes alongside such rejections, so
+// nobody believes evidence was shared that was not.
+func transferOutcome(out string) (string, bool) {
 	differ := 0
 	for _, l := range lines(out) {
+		t := strings.TrimSpace(l)
 		switch {
-		case strings.Contains(l, "[remote rejected]") || strings.Contains(l, "declined") || strings.HasPrefix(strings.TrimSpace(l), "fatal:"):
-			return tail(out, 3), false
-		case strings.Contains(l, "[rejected]"):
+		case strings.HasPrefix(t, "! [rejected]"):
 			differ++
+		case strings.HasPrefix(t, "! [") || strings.HasPrefix(t, "fatal:"):
+			return tail(out, 3), false
 		}
 	}
 	if differ > 0 {
