@@ -37,13 +37,36 @@ func unbound(cfg *Config, path string) bool {
 // BoundTree is the tree a receipt is bound to: the working tree (or, in the
 // pre-commit hook, the index being committed) without its unbound paths.
 func BoundTree(root string, cfg *Config, fromIndex bool) (string, error) {
+	if fromIndex {
+		return boundTree(root, cfg, treeSource{index: true})
+	}
+	return boundTree(root, cfg, treeSource{})
+}
+
+// boundTreeOf is the bound tree of a commit (or of any tree-ish).
+func boundTreeOf(root string, cfg *Config, rev string) (string, error) {
+	return boundTree(root, cfg, treeSource{rev: rev})
+}
+
+// treeSource: the working tree (zero value), the index, or a revision.
+type treeSource struct {
+	index bool
+	rev   string
+}
+
+func boundTree(root string, cfg *Config, src treeSource) (string, error) {
 	idx, done, err := tempIndex(root)
 	if err != nil {
 		return "", err
 	}
 	defer done()
 	env := append(os.Environ(), "GIT_INDEX_FILE="+idx)
-	if fromIndex {
+	switch {
+	case src.rev != "":
+		if _, msg, ok := GitIn(root, "", env, "read-tree", src.rev); !ok {
+			return "", failf("git read-tree %s failed: %s", src.rev, msg)
+		}
+	case src.index:
 		real, _ := Git(root, "rev-parse", "--git-path", "index")
 		if !filepath.IsAbs(real) {
 			real = filepath.Join(root, real)
@@ -55,7 +78,7 @@ func BoundTree(root string, cfg *Config, fromIndex bool) (string, error) {
 		if err := os.WriteFile(idx, b, 0o644); err != nil {
 			return "", err
 		}
-	} else {
+	default:
 		if _, ok := ResolveCommit(root, "HEAD"); ok {
 			if _, msg, ok := GitIn(root, "", env, "read-tree", "HEAD"); !ok {
 				return "", failf("git read-tree failed: %s", msg)
@@ -72,6 +95,11 @@ func BoundTree(root string, cfg *Config, fromIndex bool) (string, error) {
 			drop = append(drop, p)
 		}
 	}
+	return writeTreeWithout(root, env, drop)
+}
+
+// writeTreeWithout removes paths from the index env names and writes it.
+func writeTreeWithout(root string, env []string, drop []string) (string, error) {
 	if len(drop) > 0 {
 		if _, msg, ok := GitIn(root, strings.Join(drop, "\x00")+"\x00", env, "update-index", "--force-remove", "-z", "--stdin"); !ok {
 			return "", failf("git update-index failed: %s", msg)
@@ -82,6 +110,23 @@ func BoundTree(root string, cfg *Config, fromIndex bool) (string, error) {
 		return "", failf("git write-tree failed: %s", msg)
 	}
 	return tree, nil
+}
+
+// treeWithout is tree minus paths.
+func treeWithout(root, tree string, drop []string) (string, error) {
+	if len(drop) == 0 {
+		return tree, nil
+	}
+	idx, done, err := tempIndex(root)
+	if err != nil {
+		return "", err
+	}
+	defer done()
+	env := append(os.Environ(), "GIT_INDEX_FILE="+idx)
+	if _, msg, ok := GitIn(root, "", env, "read-tree", tree); !ok {
+		return "", failf("git read-tree failed: %s", msg)
+	}
+	return writeTreeWithout(root, env, drop)
 }
 
 // WriteRecord stores a gate record: a commit of the tested tree (parent
@@ -104,28 +149,6 @@ func WriteRecord(root, tree, receipt string, notes []string) error {
 		return failf("cannot retain the gate record: %s", out)
 	}
 	return nil
-}
-
-// findRecord returns the tree of the record holding exactly this receipt.
-func findRecord(root, receipt string) (tree string, ok bool) {
-	m := receiptTree.FindStringSubmatch(receipt)
-	if m == nil {
-		return "", false
-	}
-	out, _ := Git(root, "for-each-ref", "--format=%(objectname) %(tree)", gateRefPrefix)
-	for _, l := range lines(out) {
-		f := strings.Fields(l)
-		if len(f) != 2 || !strings.HasPrefix(f[1], m[1]) {
-			continue
-		}
-		body, _ := Git(root, "log", "-1", "--format=%B", f[0])
-		for _, bl := range lines(body) {
-			if strings.TrimSpace(bl) == strings.TrimSpace(receipt) {
-				return f[1], true
-			}
-		}
-	}
-	return "", false
 }
 
 // Finished is a card whose machine evidence is complete: done, or waiting
@@ -216,95 +239,6 @@ func sameEvidence(a, b *Card) bool {
 	return strings.Join(claimKeys(a), "\n") == strings.Join(claimKeys(b), "\n")
 }
 
-// closingProblems judges a card on the commit where it finishes: it becomes
-// awaiting-author or done here, and in no parent of this commit (HEAD, or a
-// MERGE_HEAD) was it done, or awaiting-author with the same evidence. Each
-// claim is judged once, where it is made: a card closed on a branch is not
-// re-judged when the branch is merged, and a card already finished in
-// history is not re-judged by later commits.
-//
-// Judged then: a passing receipt that covers the gate, backed by a record
-// whose tree is the tree being finished, and every RED claim and fault
-// verified by `verify-red` (a claim nobody re-ran does not count).
-func closingProblems(root string, cfg *Config, card *Card, staged bool) []string {
-	if !finished(card.Meta["status"]) || inGate(root) {
-		return nil
-	}
-	for _, p := range nextParents(root) {
-		old, ok := gitShow(root, p, card.Rel)
-		if !ok {
-			continue
-		}
-		prev := ParseCard(old, card.Rel)
-		if s := prev.Meta["status"]; s == "done" || (s == "awaiting-author" && sameEvidence(prev, card)) {
-			return nil
-		}
-	}
-	probs := unverifiedClaims(root, card)
-	last := lastOK(card)
-	switch {
-	case last == nil && card.Meta["status"] == "done":
-		return probs // LintCard reports the missing receipt
-	case last == nil:
-		return append(probs, "an awaiting-author card needs a `GATE: <rev> ok …` receipt (keel gate --record "+card.Rel+"): only the author's hand checks may be left")
-	case card.Meta["status"] != "done" && !ReceiptCovers(last.Results, cfg.ReceiptRuleFor(card)):
-		// (a done card's coverage is LintCard's, for every done card)
-		return append(probs, "the latest GATE receipt does not show every gate step exiting 0; re-run `keel gate --record "+card.Rel+"`")
-	}
-	return append(probs, receiptProblems(root, cfg, card, last, staged)...)
-}
-
-// receiptProblems: the receipt has a record, and the record's tree is the
-// tree being finished.
-func receiptProblems(root string, cfg *Config, card *Card, last *Receipt, staged bool) []string {
-	line := "GATE: " + last.Rev + " ok" + last.Results
-	if !receiptTree.MatchString(last.Results) {
-		return []string{"the GATE receipt is not bound to a tested tree (hand-written, or from keel < 1.1); re-run `keel gate --record " + card.Rel + "`"}
-	}
-	tree, ok := findRecord(root, line)
-	if !ok {
-		return []string{"the GATE receipt has no record under " + gateRefPrefix + " in this repository: only `keel gate --record` writes one"}
-	}
-	now, err := BoundTree(root, cfg, staged)
-	if err != nil {
-		return []string{err.Error()}
-	}
-	if now != tree {
-		// A file that was lying around untracked while the gate ran and is
-		// not part of what is closed now (build output, a scratch file) is
-		// not a change to the tested code; everything else is.
-		out, _ := Git(root, "-c", "core.quotePath=false", "diff", "--name-status", "--no-renames", tree, now)
-		var changed, leftOut []string
-		for _, l := range lines(out) {
-			f := strings.SplitN(l, "\t", 2)
-			if len(f) != 2 {
-				continue
-			}
-			_, tracked := Git(root, "cat-file", "-e", "HEAD:"+f[1])
-			if f[0] == "D" && !tracked {
-				continue
-			}
-			// In the hook: the gate tested a change this commit does not
-			// carry (the path is committed as it is at HEAD). Typically
-			// another session's uncommitted work in a shared worktree.
-			if _, same := Git(root, "diff", "--cached", "--quiet", "HEAD", "--", f[1]); staged && same {
-				leftOut = append(leftOut, f[1])
-				continue
-			}
-			changed = append(changed, f[1])
-		}
-		var probs []string
-		if len(changed) > 0 {
-			probs = append(probs, fmt.Sprintf("the GATE receipt is stale: %s changed after the gate ran; re-run `keel gate --record %s`", firstFive(changed), card.Rel))
-		}
-		if len(leftOut) > 0 {
-			probs = append(probs, fmt.Sprintf("the GATE receipt covers a tree this commit is not: the gate also tested uncommitted changes to %s, which this commit leaves out; stage the commit, then `keel gate --staged --record %s` tests exactly what is staged", firstFive(leftOut), card.Rel))
-		}
-		return probs
-	}
-	return nil
-}
-
 // Verification records: a RED line or a fault patch is a claim anyone can
 // type. `verify-red` re-derives it, and only a card that verified in full
 // writes a record under refs/keel/verified/ listing each claim it proved. A
@@ -392,5 +326,5 @@ func unverifiedClaims(root string, card *Card) []string {
 	if len(missing) == 0 {
 		return nil
 	}
-	return []string{fmt.Sprintf("claims never verified: %s; run `keel verify-red %s` (a claim only counts once keel has re-run it)", strings.Join(missing, ", "), card.Rel)}
+	return []string{fmt.Sprintf("claims never verified: %s; run `keel verify-red %s` (a claim only counts once keel has re-run it; one verified on another machine arrives with `keel sync --fetch`)", strings.Join(missing, ", "), card.Rel)}
 }

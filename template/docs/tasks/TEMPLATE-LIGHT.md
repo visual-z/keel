@@ -29,3 +29,7 @@ baseline: ⟨开卡时的 commit⟩
 ## 证据
 
 ⟨RED: <commit> <过滤串>  /  keel-inject 补丁  /  GATE 回执由 gate --record 写入⟩
+
+## 交接
+
+<!-- 会话收尾时覆盖成最新一条：做了什么 / 卡在哪 / 下一步。`keel status` 显示前三行。 -->

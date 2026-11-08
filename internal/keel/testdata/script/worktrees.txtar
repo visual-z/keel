@@ -1,0 +1,60 @@
+# `keel status` is where a session starts. It shows each active card's
+# handoff (the card's own notes for the next session, so no shared log is
+# edited by every branch), names files another worktree changes too, and
+# with --worktrees lists every worktree. A repository with one worktree
+# sees no worktree lines at all.
+repo
+exec keel adopt
+exec sh -c 'echo map > AGENTS.md'
+commit 'chore: adopt keel'
+cp card.md docs/tasks/chore-a.md
+commit 'docs(tasks): open chore-a'
+
+exec keel status
+stdout 'doing .*chore-a.md'
+stdout '^    - 做了什么：拆好了解析器'
+stdout '^    - 下一步：接上写入路径'
+! stdout 'comment'
+! stdout 'worktree'
+! stdout 'overlap'
+
+# Another worktree edits the same file (uncommitted): both will meet at merge.
+exec git worktree add -q .home/wt-b -b b
+exec sh -c 'cd .home/wt-b && printf "# calc\n9\n# end\n" > calc.txt'
+setvalue 7
+exec keel status
+stdout 'overlap: .home/wt-b \[b\] also changes calc.txt \(1 file\(s\)\)'
+setvalue 4
+exec keel status
+! stdout 'overlap'
+
+# A worktree with nothing of its own left is merged and clean: listed, never removed.
+exec git worktree add -q .home/wt-c -b c
+exec keel status --worktrees
+stdout 'worktrees: 3'
+stdout '\* .* \[main\]'
+stdout '.home/wt-b \[b\] \+0 -0, 1 uncommitted'
+stdout '.home/wt-c \[c\] \+0 -0, 0 uncommitted, merged and clean'
+stdout '1 worktree\(s\) are merged and clean'
+exists .home/wt-c/calc.txt
+
+-- card.md --
+---
+type: chore
+status: doing
+weight: light
+created: 2026-01-01
+---
+## 问题
+x
+## 完成定义
+- **D1** x
+  - 检：test `adds_two`
+## 证据
+RED: none — process only
+## 交接
+<!-- comment -->
+- 做了什么：拆好了解析器
+- 卡在哪：无
+- 下一步：接上写入路径
+- 第四行不显示

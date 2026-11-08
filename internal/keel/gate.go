@@ -138,7 +138,9 @@ func Gate(root string, cfg *Config, o gateOpts, w io.Writer) error {
 	if err := os.MkdirAll(logs, 0o755); err != nil {
 		return err
 	}
-	stamp := time.Now().Format("20060102-150405")
+	// The pid keeps two gates started in the same second in one worktree
+	// (two sessions, or --staged beside a plain run) from sharing logs.
+	stamp := fmt.Sprintf("%s-%d", time.Now().Format("20060102-150405"), os.Getpid())
 	var notes []string
 	results := make([]string, len(cfg.Gate.Step))
 	ok := true

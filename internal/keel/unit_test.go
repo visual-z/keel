@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -492,6 +493,109 @@ func TestInlineTestRegionsEndWithTheirBlockOrItem(t *testing.T) {
 		}
 		if reg[ln] != in {
 			t.Fatalf("line %d: in test region = %v, want %v", ln, reg[ln], in)
+		}
+	}
+}
+
+func TestConcurrentInstallsOfOneReleaseLeaveOneIntactBinaryAndNoTemporaryFiles(t *testing.T) {
+	t.Setenv("KEEL_HOME", t.TempDir())
+	t.Setenv("KEEL_DOWNLOAD_BASE", fakeRelease(t, "1.1.0", false))
+	bin := toolchainPath("1.1.0")
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := installRelease("1.1.0", bin); err != nil {
+				errs <- err
+				return
+			}
+			// Every installer may run the binary as soon as it returns.
+			if b, err := os.ReadFile(bin); err != nil || string(b) != "#!/bin/sh\necho pinned\n" {
+				errs <- fmt.Errorf("installed binary is %q (%v)", b, err)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	entries, _ := os.ReadDir(filepath.Dir(bin))
+	if len(entries) != 1 {
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("the release directory must hold only keel, has %v", names)
+	}
+}
+
+// The bulk readers (one history walk, one cat-file process) must answer
+// exactly what the per-file commands they replace answer: renames inside the
+// directory, a card deleted and re-added, a card added on two branches, a
+// path that is a directory, and paths that never existed.
+func TestBulkHistoryReadsAgreeWithPerFileGit(t *testing.T) {
+	dir := t.TempDir()
+	env := append(os.Environ(), "GIT_AUTHOR_NAME=fixture", "GIT_AUTHOR_EMAIL=f@example.invalid",
+		"GIT_COMMITTER_NAME=fixture", "GIT_COMMITTER_EMAIL=f@example.invalid", "GIT_CONFIG_NOSYSTEM=1")
+	run := func(args ...string) string {
+		out, msg, ok := GitIn(dir, "", env, args...)
+		if !ok {
+			t.Fatalf("git %v: %s", args, msg)
+		}
+		return out
+	}
+	write := func(p, text string) {
+		full := filepath.Join(dir, p)
+		os.MkdirAll(filepath.Dir(full), 0o755)
+		if err := os.WriteFile(full, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit := func(msg string) { run("add", "-A"); run("commit", "-q", "--allow-empty", "-m", msg) }
+	run("init", "-q", "-b", "main")
+	write("t/a.md", "a\n")
+	write("t/b.md", "same\n")
+	commit("add a b")
+	run("mv", "t/b.md", "t/c.md") // identical content: a rename to the eye
+	commit("rename b")
+	os.Remove(filepath.Join(dir, "t/a.md"))
+	commit("drop a")
+	write("t/a.md", "a again\n")
+	commit("re-add a")
+	run("checkout", "-q", "-b", "side")
+	write("t/d.md", "side\n")
+	commit("d on side")
+	run("checkout", "-q", "main")
+	write("t/d.md", "main\n")
+	commit("d on main")
+	run("merge", "-q", "-s", "ours", "-m", "merge side", "side")
+	write("t/sub/e.md", "e\n")
+	commit("nested")
+
+	fp := newFreezePoints(dir)
+	for _, p := range []string{"t/a.md", "t/b.md", "t/c.md", "t/d.md", "t/sub/e.md", "t/missing.md"} {
+		s1, x1, ok1, e1 := FirstCommitted(dir, p)
+		s2, x2, ok2, e2 := fp.FirstCommitted(p)
+		if s1 != s2 || x1 != x2 || ok1 != ok2 || (e1 == nil) != (e2 == nil) {
+			t.Errorf("%s: per-file (%s %q %v %v) != bulk (%s %q %v %v)", p, s1, x1, ok1, e1, s2, x2, ok2, e2)
+		}
+	}
+	head := run("rev-parse", "HEAD")
+	for _, p := range []string{"t/a.md", "t/sub", "t/missing.md", "t/sub/e.md"} {
+		want, wantOK := "", false
+		if r, err := Run(dir, nil, 0, "", "git", "cat-file", "-e", head+":"+p); err == nil && r.Code == 0 {
+			if ty, _ := Git(dir, "cat-file", "-t", head+":"+p); ty == "blob" {
+				want, _ = Git(dir, "cat-file", "blob", head+":"+p)
+				want += "\n"
+				wantOK = true
+			}
+		}
+		got, ok := gitShow(dir, head, p)
+		if ok != wantOK || got != want {
+			t.Errorf("gitShow %s: got (%q, %v), want (%q, %v)", p, got, ok, want, wantOK)
 		}
 	}
 }

@@ -1,0 +1,150 @@
+# Evidence is shared through the remote, and a pushed branch is judged from
+# it: a teammate's clone and CI see what the author's machine proved. What
+# is published never carries files that were only lying around untracked
+# while the gate ran. A branch moved onto a newer trunk keeps its receipts
+# when its own change is unchanged; one whose change was edited does not.
+mkdir proj
+cd proj
+repo
+exec keel adopt
+exec sh -c 'echo map > AGENTS.md'
+commit 'chore: adopt keel'
+exec git init -q --bare -b main $WORK/remote.git
+exec git remote add origin $WORK/remote.git
+exec git push -q origin main
+
+# A card closes on a branch while scratch output lies around untracked.
+exec git checkout -q -b feat
+cp $WORK/chore.md docs/tasks/chore-a.md
+commit 'docs(tasks): open chore-a'
+exec sh -c 'echo scratch > scratch.out'
+exec sh -c 'sed -i.bak "s/status: doing/status: done/" docs/tasks/chore-a.md && rm docs/tasks/chore-a.md.bak'
+exec keel gate --record docs/tasks/chore-a.md
+exec git add docs/tasks/chore-a.md
+exec git commit -q -m 'chore: close chore-a'
+
+# Pushing the branch pushes its evidence: a closing record, never the local
+# gate records, and the closing record leaves the scratch file out.
+exec git push -q origin feat
+exec git --git-dir=$WORK/remote.git for-each-ref --format=%(refname) refs/keel/
+stdout '^refs/keel/closed/'
+! stdout '^refs/keel/gate/'
+exec sh -c 'git --git-dir=$WORK/remote.git ls-tree -r --name-only $(git --git-dir=$WORK/remote.git for-each-ref --format="%(objectname)" refs/keel/closed/)'
+stdout '^calc.txt$'
+! stdout scratch.out
+exec sh -c 'git --git-dir=$WORK/remote.git log -1 --format=%B $(git --git-dir=$WORK/remote.git for-each-ref --format="%(objectname)" refs/keel/closed/)'
+stdout 'left out: 1 path\(s\) that were untracked'
+
+# A fresh clone judges the branch from the shared evidence.
+cd $WORK
+exec git clone -q --no-local remote.git clone
+cd clone
+exec git checkout -q feat
+exec keel ci
+stdout 'ci: 1 closing\(s\) since merge base with main, 0 with problems'
+
+# A closing pushed without its evidence fails CI until the author syncs.
+cd $WORK/proj
+cp $WORK/chore.md docs/tasks/chore-b.md
+commit 'docs(tasks): open chore-b'
+exec sh -c 'sed -i.bak "s/status: doing/status: done/" docs/tasks/chore-b.md && rm docs/tasks/chore-b.md.bak'
+exec keel gate --record docs/tasks/chore-b.md
+exec git add docs/tasks/chore-b.md
+exec git commit -q -m 'chore: close chore-b'
+env KEEL_SYNC=0
+exec git push -q origin feat
+env KEEL_SYNC=
+cd $WORK/clone
+exec git pull -q --ff-only origin feat
+! exec keel ci
+stdout 'FAIL  docs/tasks/chore-b.md \(finishes at [0-9a-f]{12}\)'
+stdout 'has no record under'
+stdout 'keel sync'
+cd $WORK/proj
+exec keel sync
+stdout 'sync: origin; 1 closing\(s\) published'
+cd $WORK/clone
+exec keel ci
+stdout '2 closing\(s\)'
+
+# Trunk moves and the branch is rebased onto it (no hook runs in a rebase):
+# the closing commits' trees were never tested, but each card's change is
+# patch-identical to what was, so the receipts still hold.
+cd $WORK/proj
+exec git checkout -q main
+exec sh -c 'echo trunk > trunk.txt'
+commit 'chore: trunk moves'
+exec git push -q origin main
+exec git checkout -q feat
+exec git rebase -q main
+exec git push -q -f origin feat
+cd $WORK/clone
+exec git fetch -q origin main:main
+exec git fetch -q origin
+exec git reset -q --hard origin/feat
+exec keel ci
+stdout '2 closing\(s\)'
+# With gate.exact_tree a closing must be exactly the tested tree.
+exec sh -c 'printf "[gate]\nexact_tree = true\n\n" | cat - keel.toml > k.toml && mv k.toml keel.toml'
+! exec keel ci
+stdout 'stale: trunk.txt changed after the gate ran'
+exec git checkout -q -- keel.toml
+
+# A rewrite that changes the card's own change is caught: here the closing
+# commit is amended with a code change and force-pushed.
+cd $WORK/proj
+exec git checkout -q HEAD~1 -- calc.txt
+setvalue 5
+exec git add calc.txt
+exec git commit -q --amend --no-verify --no-edit
+exec git push -q -f origin feat
+stderr 'chore-b.md closes at [0-9a-f]{12} but is not published: the GATE receipt is stale'
+cd $WORK/clone
+exec git fetch -q origin
+exec git reset -q --hard origin/feat
+! exec keel ci
+stdout 'FAIL  docs/tasks/chore-b.md'
+stdout 'stale: calc.txt changed after the gate ran'
+
+# Locally too: gated, then rebased onto a newer trunk before the closing
+# commit. The hook accepts the closing because the change is the tested one.
+cd $WORK/proj
+exec git reset -q --hard HEAD~1
+exec git checkout -q -b feat2 main
+cp $WORK/chore.md docs/tasks/chore-d.md
+commit 'docs(tasks): open chore-d'
+exec sh -c 'sed -i.bak "s/status: doing/status: done/" docs/tasks/chore-d.md && rm docs/tasks/chore-d.md.bak'
+exec keel gate --record docs/tasks/chore-d.md
+exec git stash -q
+exec git checkout -q main
+exec sh -c 'echo again > trunk2.txt'
+commit 'chore: trunk moves again'
+exec git checkout -q feat2
+exec git rebase -q main
+exec git stash pop -q
+# ...but not a change of its own made after the gate.
+setvalue 6
+exec git add calc.txt docs/tasks/chore-d.md
+! exec git commit -q -m 'chore: close chore-d'
+stderr 'stale: calc.txt changed after the gate ran'
+! stderr 'trunk2.txt'
+exec git reset -q calc.txt
+exec git checkout -q -- calc.txt
+exec git commit -q -m 'chore: close chore-d'
+exec git log --format=%s -1
+stdout 'close chore-d'
+
+-- chore.md --
+---
+type: chore
+status: doing
+weight: light
+created: 2026-01-01
+---
+## 问题
+x
+## 完成定义
+- **D1** x
+  - 检：test `adds_two`
+## 证据
+RED: none — process only

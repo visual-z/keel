@@ -1,0 +1,40 @@
+# A card is judged once, by the keel the repository pinned where it
+# finished. `keel ci` over a range that reaches back past an upgrade does
+# not re-judge closings made under a release that asked for less evidence.
+repo
+exec keel adopt
+exec sh -c 'echo map > AGENTS.md'
+commit 'chore: adopt keel'
+exec git checkout -q -b side
+
+# Closed under keel 1.2.0 (no published evidence then), with --no-verify.
+cp card.md docs/tasks/chore-old.md
+exec sh -c 'sed -i.bak "s/0.0.0-dev/1.2.0/" keel.toml && rm keel.toml.bak'
+commit 'chore: close chore-old under 1.2.0'
+exec git checkout -q $BASE -- keel.toml
+commit 'chore: back to the current pin'
+exec keel ci --no-fetch
+stdout 'ci: 0 closing\(s\) since merge base with main, 0 with problems; 1 closed under keel < 1.3.0'
+
+# The same closing under the current pin is judged.
+cp card.md docs/tasks/chore-new.md
+commit 'chore: close chore-new'
+! exec keel ci --no-fetch
+stdout 'FAIL  docs/tasks/chore-new.md'
+stdout 'an awaiting-author card needs a `GATE'
+! stdout 'chore-old'
+
+-- card.md --
+---
+type: chore
+status: awaiting-author
+weight: light
+created: 2026-01-01
+---
+## 问题
+x
+## 完成定义
+- **D1** x
+  - 检：author 打开看看
+## 证据
+RED: none — process only

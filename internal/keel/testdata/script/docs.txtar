@@ -33,9 +33,20 @@ stderr 'out of order at 3→2'
 ! stderr '9→1'
 rm PLAN.md
 
-cp fixture-progress.txt docs/PROGRESS.md
+# New decisions take slug ids: two branches that each add one merge without
+# renumbering, in either order. Old numbered ids stay as they are. An id
+# used twice is still caught.
+cp fixture-plan-slugs.txt PLAN.md
+exec keel check-docs
+exec sh -c 'printf "| ref-sync | again |\n" >> PLAN.md'
 ! exec keel check-docs
-stderr 'newest first; 2026-01-05 after 2026-01-03'
+stderr 'decision ids under `决策记录` must be unique; repeated: ref-sync'
+rm PLAN.md
+
+# A progress log is not an ordering contract: entries merged from two
+# branches in either order pass.
+cp fixture-progress.txt docs/PROGRESS.md
+exec keel check-docs
 rm docs/PROGRESS.md
 
 cp inv.md docs/INVARIANTS.md
@@ -91,6 +102,14 @@ see `pkg/gone`
 | 1 | a |
 | 3 | b |
 | 2 | c |
+-- fixture-plan-slugs.txt --
+## 决策记录
+| # | d |
+|---|---|
+| 1 | a |
+| 2 | b |
+| worktree-status | c |
+| ref-sync | d |
 -- fixture-progress.txt --
 ## 2026-01-03
 ## 2026-01-05

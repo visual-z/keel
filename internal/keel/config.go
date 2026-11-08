@@ -22,6 +22,7 @@ type Config struct {
 	Guard    GuardSection
 	Docs     DocsSection
 	Mutate   MutateSection
+	Sync     SyncSection
 	Boundary BoundarySection
 }
 
@@ -47,6 +48,12 @@ type GateSection struct {
 	// gate (closing notes, the card itself) does not make the receipt stale.
 	// Default: markdown outside the test paths; the hook still checks it.
 	Unbound []string `toml:"unbound"`
+	// ExactTree: a card closes only on exactly the tree its gate tested.
+	// Default false: a closing whose tree differs only because the branch
+	// moved onto a newer trunk (rebase, merge, another session committing to
+	// trunk) passes when the branch's own change is patch-identical to the
+	// tested one, the way git cherry recognises a rebased commit.
+	ExactTree bool `toml:"exact_tree"`
 }
 
 type GateStep struct {
@@ -131,6 +138,16 @@ type DocsSection struct {
 	// git's renames instead of demanding the record be rewritten.
 	Historical []string `toml:"historical"`
 	MapFiles   []string `toml:"map_files"`
+}
+
+// SyncSection: evidence (refs/keel/*) is shared through a git remote.
+type SyncSection struct {
+	// Remote is where `keel sync` and the pre-push hook exchange evidence
+	// (default: origin).
+	Remote string `toml:"remote"`
+	// Auto: the pre-push hook also pushes the evidence for what is being
+	// pushed (default true). It never blocks a push.
+	Auto *bool `toml:"auto"`
 }
 
 type MutateSection struct {
@@ -244,6 +261,7 @@ func (c *Config) applyDefaults() {
 	c.Paths.Tasks = orStr(c.Paths.Tasks, "docs/tasks")
 	c.Paths.LegacyManifest = orStr(c.Paths.LegacyManifest, "docs/tasks/legacy.txt")
 	c.Guard.Base = orStr(c.Guard.Base, "main")
+	c.Sync.Remote = orStr(c.Sync.Remote, "origin")
 	d := &c.Docs
 	d.Agents = orStr(d.Agents, "AGENTS.md")
 	d.Playbook = orStr(d.Playbook, "docs/PLAYBOOK.md")

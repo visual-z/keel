@@ -124,13 +124,22 @@ func installRelease(version, bin string) error {
 		if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
 			return err
 		}
-		tmp := bin + ".download"
-		f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
+		// A private temporary file per process, renamed into place: several
+		// worktrees' hooks run the first keel after a pin bump at once, and
+		// a shared download path let one process rename (and run) a file
+		// another was still truncating and writing.
+		f, err := os.CreateTemp(filepath.Dir(bin), ".keel-download-*")
 		if err != nil {
 			return err
 		}
+		tmp := f.Name()
 		_, cerr := io.Copy(f, io.LimitReader(tr, 256<<20))
-		f.Close()
+		if err := f.Close(); cerr == nil {
+			cerr = err
+		}
+		if cerr == nil {
+			cerr = os.Chmod(tmp, 0o755)
+		}
 		if cerr != nil {
 			os.Remove(tmp)
 			return cerr

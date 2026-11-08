@@ -17,8 +17,9 @@ var (
 	schemeRe   = regexp.MustCompile(`^[a-z]+:|^#|^mailto:`)
 	mapSkip    = regexp.MustCompile(`[<>⟨⟩*{}$:|]`)
 	ruleRe     = regexp.MustCompile(`(?m)^- \*\*`)
-	decisionRe = regexp.MustCompile(`(?m)^\|\s*(\d+)\s*\|`)
-	progressRe = regexp.MustCompile(`(?m)^## (` + datePat + `)`)
+	// A decision is a table row whose first cell is its id: a number (the
+	// old scheme, kept for decisions already made) or a short slug.
+	decisionRe = regexp.MustCompile(`(?m)^\|\s*(\d+|[a-z][a-z0-9]*(?:-[a-z0-9]+)*)\s*\|`)
 	tableSep   = regexp.MustCompile(`^\|[\s:|-]+\|$`)
 	invID      = regexp.MustCompile(`^INV-\d+$`)
 	fileExt    = regexp.MustCompile(`\.\w+$`)
@@ -200,6 +201,40 @@ func checkGlossary(root, ctxPath string, dirs, files []string) []string {
 	return probs
 }
 
+// decisionProblems: every decision id is unique. Numbered ids must also
+// increase, as they always had to; new decisions take a slug instead, so
+// two branches that each add one do not both take the next number and
+// collide when they merge (MADR, spec-kit and Backlog.md all ran into
+// this; log4brains moved to slugs for the same reason).
+func decisionProblems(plan, heading, body string) []string {
+	var probs, dup, bad []string
+	seen := map[string]bool{}
+	last := -1
+	for _, m := range decisionRe.FindAllStringSubmatch(body, -1) {
+		id := m[1]
+		if seen[id] {
+			dup = append(dup, id)
+		}
+		seen[id] = true
+		if n, err := strconv.Atoi(id); err == nil {
+			if n <= last {
+				bad = append(bad, fmt.Sprintf("%d→%d", last, n))
+			}
+			last = n
+		}
+	}
+	if len(dup) > 0 {
+		probs = append(probs, fmt.Sprintf("%s: decision ids under `%s` must be unique; repeated: %s", plan, heading, firstFive(dup)))
+	}
+	if len(bad) > 0 {
+		if len(bad) > 8 {
+			bad = bad[:8]
+		}
+		probs = append(probs, fmt.Sprintf("%s: numbered decisions under `%s` must increase; out of order at %s (new decisions take a slug id, which needs no order)", plan, heading, strings.Join(bad, ", ")))
+	}
+	return probs
+}
+
 func CheckDocs(root string, cfg *Config, w io.Writer) error {
 	d := cfg.Docs
 	var probs []string
@@ -275,39 +310,10 @@ func CheckDocs(root string, cfg *Config, w io.Writer) error {
 		}
 	}
 	if body, ok := sectionText(readFile(filepath.Join(root, d.Plan)), d.DecisionsHeading); ok {
-		var nums []int
-		for _, m := range decisionRe.FindAllStringSubmatch(body, -1) {
-			n, _ := strconv.Atoi(m[1])
-			nums = append(nums, n)
-		}
-		var bad []string
-		for i := 1; i < len(nums); i++ {
-			if nums[i] <= nums[i-1] {
-				bad = append(bad, fmt.Sprintf("%d→%d", nums[i-1], nums[i]))
-			}
-		}
-		if len(bad) > 0 {
-			if len(bad) > 8 {
-				bad = bad[:8]
-			}
-			probs = append(probs, fmt.Sprintf("%s: decision numbers under `%s` must be unique and increasing; out of order at %s", d.Plan, d.DecisionsHeading, strings.Join(bad, ", ")))
-		}
+		probs = append(probs, decisionProblems(d.Plan, d.DecisionsHeading, body)...)
 	}
 	probs = append(probs, checkRegistry(root, d.Invariants, true, files)...)
 	probs = append(probs, checkRegistry(root, d.Fixtures, false, files)...)
-	dates := progressRe.FindAllStringSubmatch(readFile(filepath.Join(root, d.Progress)), -1)
-	var bad []string
-	for i := 1; i < len(dates); i++ {
-		if dates[i][1] > dates[i-1][1] {
-			bad = append(bad, dates[i][1]+" after "+dates[i-1][1])
-		}
-	}
-	if len(bad) > 0 {
-		if len(bad) > 5 {
-			bad = bad[:5]
-		}
-		probs = append(probs, fmt.Sprintf("%s: entries must be newest first; %s", d.Progress, strings.Join(bad, ", ")))
-	}
 	probs = append(probs, checkGlossary(root, d.Glossary, d.GlossarySourceDirs, files)...)
 	note := ""
 	if followed > 0 {

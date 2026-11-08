@@ -228,8 +228,35 @@ func NewCard(root string, cfg *Config, typ, slug string, light bool, w io.Writer
 	return nil
 }
 
-func Status(root string, cfg *Config, all bool, w io.Writer) error {
-	type row struct{ status, typ, weight, created, name string }
+// handoffHeading is the card section a session leaves for the next one:
+// what was done, where it is stuck, what comes next. It lives in the card
+// (markdown, not bound by receipts) instead of one shared log, so parallel
+// branches never edit the same lines; `keel status` shows it.
+const handoffHeading = "交接"
+
+// handoffLines: the first lines of a card's handoff section.
+func handoffLines(text string, max int) []string {
+	body, ok := sectionText(fencedCode.ReplaceAllString(text, ""), handoffHeading)
+	if !ok {
+		return nil
+	}
+	body = htmlComment.ReplaceAllString(body, "")
+	var out []string
+	for _, l := range lines(body) {
+		if l = strings.TrimSpace(l); l != "" && len(out) < max {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+var htmlComment = regexp.MustCompile(`(?s)<!--.*?-->`)
+
+func Status(root string, cfg *Config, all, worktrees bool, w io.Writer) error {
+	type row struct {
+		status, typ, weight, created, name string
+		handoff                            []string
+	}
 	order := map[string]int{"doing": 0, "blocked": 1, "awaiting-author": 2, "todo": 3, "done": 4}
 	var rows []row
 	for _, p := range CardPaths(root, cfg) {
@@ -238,7 +265,13 @@ func Status(root string, cfg *Config, all bool, w io.Writer) error {
 			return err
 		}
 		get := func(k string) string { return orStr(c.Meta[k], "?") }
-		rows = append(rows, row{get("status"), get("type"), get("weight"), get("created"), filepath.Base(p)})
+		r := row{status: get("status"), typ: get("type"), weight: get("weight"), created: get("created"), name: filepath.Base(p)}
+		// Only work in progress: an awaiting-author backlog can be hundreds
+		// of cards, and its next step is the author's, not a session's.
+		if s := r.status; s == "doing" || s == "blocked" {
+			r.handoff = handoffLines(c.Text, 3)
+		}
+		rows = append(rows, r)
 	}
 	sort.SliceStable(rows, func(i, j int) bool {
 		oi, ok := order[rows[i].status]
@@ -261,6 +294,9 @@ func Status(root string, cfg *Config, all bool, w io.Writer) error {
 		}
 		shown++
 		fmt.Fprintf(w, "%-16s %-9s %-6s %-11s %s\n", r.status, r.typ, r.weight, r.created, r.name)
+		for _, l := range r.handoff {
+			fmt.Fprintf(w, "    %s\n", l)
+		}
 	}
 	note := ""
 	if !all {
@@ -270,6 +306,7 @@ func Status(root string, cfg *Config, all bool, w io.Writer) error {
 		note += fmt.Sprintf(", %d legacy not shown", n)
 	}
 	fmt.Fprintf(w, "%d card(s)%s\n", shown, note)
+	worktreeStatus(root, cfg, worktrees, w)
 	return nil
 }
 

@@ -33,7 +33,7 @@ go install github.com/visual-z/keel/cmd/keel@v1.2.0      # 有 Go 工具链时
 | `init --name N --stack S` | 在空仓库里写入模板、`keel.toml`（预设 S）、`mise.toml`，启用 `.githooks` | — |
 | `adopt [--stack S]` | 已有项目接入：只补缺的文件（`keel.toml`、卡模板、hooks），把现存的不合规卡写进存量清单（只写一次） | — |
 | `new <type> <slug> [--light]` | 从模板开卡，填好类型、日期和基线 commit | — |
-| `status [--all]` | 按状态列出卡 | — |
+| `status [--all] [--worktrees]` | 按状态列出卡；进行中（doing、blocked）的卡显示其 `## 交接` 的前三行；有别的 worktree 改到同样的文件时各给一行提示。`--worktrees` 列出每个 worktree：领先/落后主干、未提交的路径数、它改动的进行中的卡，并标出已合并且干净、可以删掉的（只列出，从不删除） | — |
 | `lint [卡…]` | 卡的结构：front matter、必需的节、每条 `D<n>` 都绑定了检查、状态与证据一致 | 卡的格式不合格，或者声称完成但缺少证据 |
 | `freeze-check [卡…]` | 拿当前完成定义和开卡提交（冻结点）比较；存量清单只减不增 | 完成定义被悄悄改动或删除 |
 | `verify-red <卡> [--at REV] [--repeat N] [--no-green]` | 在临时 worktree 里重跑每条 `RED:` 和每个 `keel-inject`，必须红；再在工作树里重跑，必须绿。全部通过才在 `refs/keel/verified/` 下留一条验证记录 | 测试不在测它声称的东西 |
@@ -42,10 +42,12 @@ go install github.com/visual-z/keel/cmd/keel@v1.2.0      # 有 Go 工具链时
 | `assert-guard [--base B \| --card 卡]` | 在 diff 里查删掉的断言、新增的 skip/only、测试里的早退出和 `__eq__` 覆盖、被删的测试文件。默认从与 `guard.base` 的合并基点比起；`--card` 从卡的锚点比起（见「锚点」） | 测试被弱化了 |
 | `gate [--record 卡] [--staged] [--tier T] [--keep-going] [--only a,b]` | 依次跑 `[[gate.step]]`（keel 自己的快速检查 lint、freeze-check、check-docs、check-boundaries、assert-guard 先跑，回执仍按配置顺序），直接读退出码，解析测试计数，列出失败的测试名，输出一行回执。`--record` 另外从卡的锚点跑 assert-guard（回执里的 `guard`），只记录通过的 gate，并留下记录（见「回执与日志」）；`--staged` 在临时 worktree 里测**恰好是已暂存的那棵树**；`--only` 的结果不能 `--record` | 起点或终点不是绿的 |
 | `replay [卡…] [--since REV] [--strict]` | 把每个 `keel-inject` 故障重新打到 HEAD 上，测试必须仍然红。发版前用 `--since <上个 tag>` | 测试已经抓不住它声称能抓的故障 |
-| `check-docs` | AGENTS 行数上限、PLAYBOOK 规则数上限、坏链接与绝对路径链接、地图里的过期路径、决策编号、注册表指向的位置、PROGRESS 顺序、词表禁词 | 文档和代码脱节了 |
+| `sync [--remote R] [--push \| --fetch]` | 经远端交换证据（见「团队与多 worktree」）：先 fetch，再为本分支离开主干以来收尾的卡生成收尾记录，再 push。只交换 `refs/keel/` 下可以公开的那几类，从不推本机的 gate 记录 | 远端拒绝创建 `refs/keel/*`，或不可达 |
+| `ci [--base REV] [--no-fetch]` | 在 CI 里判定推上来的分支：先取证据，在 HEAD 上跑快速检查（lint、freeze-check、check-docs、check-boundaries、从 REV 起的 assert-guard），再把 REV..HEAD 里每张收尾的卡在它收尾的那个提交上判定一次，规则和 pre-commit hook 相同。不重跑测试 | 某张卡的收尾没有证据、证据过期，或分支合并后超出了文档上限 |
+| `check-docs` | AGENTS 行数上限、PLAYBOOK 规则数上限、坏链接与绝对路径链接、地图里的过期路径、决策编号唯一、注册表指向的位置、词表禁词 | 文档和代码脱节了 |
 | `check-boundaries` | `[[boundary.rule]]` 定义的正则级架构边界 | 越界依赖或禁用调用 |
 | `mutate [--base B]` | 跑配置好的、只针对 diff 的变异测试工具 | 存活的变异体，就是测试分辨不出的改动 |
-| `hook pre-commit` / `hook commit-msg <文件>` | git hooks：快速检查（lint、冻结、文档、边界、弱化测试）全部跑完再汇总，判定的是要提交的 index；提交信息须为 Conventional Commits。`.githooks/pre-merge-commit` 让没有冲突的合并也跑同样的检查 | — |
+| `hook pre-commit` / `hook pre-push` / `hook commit-msg <文件>` | git hooks：快速检查（lint、冻结、文档、边界、弱化测试）全部跑完再汇总，判定的是要提交的 index；提交信息须为 Conventional Commits。`.githooks/pre-merge-commit` 让没有冲突的合并也跑同样的检查。`pre-push` 顺带推送本次推送的收尾所需的证据，失败只提示一行，从不阻止推送 | — |
 
 退出码：0 通过，1 检查失败（输出 `FAIL  <原因>`），2 用法错误。
 
@@ -142,6 +144,11 @@ version = "1.2.0"             # 必填：钉住的 keel 版本
 
 [gate]
 unbound = ["**/*.md"]         # 回执不绑定的路径（默认：测试路径以外的 markdown）
+exact_tree = false            # true：收尾的树必须恰好是 gate 测过的树（见「团队与多 worktree」）
+
+[sync]
+remote = "origin"             # sync、ci 与 pre-push 交换证据的远端
+auto = true                   # false：pre-push 不推证据，只用 keel sync
 
 [[gate.step]]                 # 按顺序执行；第一条失败即停
 name = "test"
@@ -199,7 +206,7 @@ playbook = "docs/PLAYBOOK.md"
 playbook_max_rules = 120
 progress = "docs/PROGRESS.md"
 plan = "PLAN.md"
-decisions_heading = "决策记录"   # 只检查这个标题下的表格编号
+decisions_heading = "决策记录"   # 只检查这个标题下表格的编号：唯一；数字编号还须递增
 invariants = "docs/INVARIANTS.md"
 fixtures = "docs/FIXTURES.md"
 glossary = "CONTEXT.md"
@@ -228,6 +235,28 @@ command = ["cargo", "mutants", "--in-diff", "{diff}"]   # {diff} 为本分支 di
 | `{args}` | 过滤串按 shell 规则拆成多个参数（`-p server --test ssh_agent live_policy::`） |
 | `{junit}` | 本次运行要写的 JUnit 报告路径（也可用在 `env` 的值里） |
 | `{existing:a,b}` | 列出的路径中，在运行目录里存在的那些（老快照里可能还没有某个测试目录） |
+
+## 团队与多 worktree
+
+keel 的证据都是 `refs/keel/` 下的 ref。git 默认只推送和拉取分支与标签，所以以前队友的 clone 和 CI 什么都看不到，收尾只在作者本机的 hook 里判定过一次。
+
+- **共享什么。** `keel sync` 和 pre-push hook 交换四类 ref：验证记录（`verified/`，空树加上证明了的声明）、保留的 RED commit、故障的来源 commit（`fault/`），以及**收尾记录**（`closed/`，每张推送出去的收尾一条）。收尾记录是被测的树去掉 gate 运行时恰好未被跟踪的文件（构建产物、草稿），所以推出去的都是项目历史里本来就有的内容。本机的 gate 记录（`gate/`）保留原样的被测树，从不推送。
+- **为什么不改默认 refspec。** 那样每次普通的 fetch 都要列出所有证据 ref。共享的 ref 都按内容命名（commit id 或补丁哈希），队友之间不会写出同名不同义的 ref，也就不需要合并；同一个故障在两台机器上首次应用于不同提交时，先到的那条保留，另一条只提示、不覆盖。
+- **托管平台。** GitHub 和 Gitea（自 go-gitea/gitea#16705 起）接受任意 `refs/*`；Gerrit 需要管理员在 `refs/keel/*` 上授予 Create Reference；GitLab 与自建服务器要先试推一次（`keel sync`）。推不上去时 pre-push 只提示一行，不阻止推送。从 fork 发起的 PR 推不了上游的 ref，这时在 CI 里直接跑 `keel gate`。
+- **CI。** 例如 GitHub Actions：`actions/checkout` 用 `fetch-depth: 0`（`keel ci` 拒绝浅克隆：冻结点和 RED commit 都在历史里），然后 `keel ci --base origin/main`（推到主干时用 `--base ${{ github.event.before }}`）：
+
+  ```yaml
+  - uses: actions/checkout@v4
+    with: { fetch-depth: 0 }
+  - run: go install github.com/visual-z/keel/cmd/keel@v<钉住的版本>   # 或 mise
+  - run: keel ci --base origin/${{ github.base_ref || 'main' }}
+  ```
+
+  PR 的合并 ref 上跑也可以：合并提交本身不会让卡重新收尾。服务端的记录谁都能推，它证明的是「有人跑过」，不是「CI 跑过」；要后者，就在 CI 里另跑项目自己的测试。
+- **rebase 之后。** rebase 和 squash 都不跑 pre-commit，收尾的树也就不再是被测的树。默认判定**补丁等价**：分支自离开主干起的改动，和 gate 测过的改动 patch-id 相同（`git cherry` 认 rebase 过的提交也用这个办法），回执就仍然成立；解决过冲突、或者主干改到了离你的改动三行以内，补丁就不同，需要重跑 gate。另一个会话在你跑完 gate 后往主干提交了不相干的东西，也按这个规则通过。要求逐字相同就设 `[gate] exact_tree = true`。
+- **交接。** 会话交接写在卡的 `## 交接`（只留最新一条），不写进所有分支都在顶部追加的 `docs/PROGRESS.md`。卡是 markdown，改它不会让回执过期。`keel init` 的 `.gitattributes` 给 `docs/PROGRESS.md` 设了 `merge=union`；已有项目要用，自己加这一行。
+- **决策编号。** 新决策用短 slug 当编号（`ref-sync`），只要求唯一；两条分支各加一条不会撞号。已有的数字编号不动，仍须递增。
+- **worktree。** 一个 agent 一个 worktree 一个分支；主 checkout 只用来合并。`keel status` 会提示和别的 worktree 改到同一批文件。缓存与依赖由各个项目自己的工具管理，keel 不在 worktree 之间共享它们：不同的锁文件共用一份依赖会装错，cargo 共用 target 目录会互相加锁。合并且干净的 worktree 由 `keel status --worktrees` 列出，删除由人来做。
 
 ## 在已有项目中采用
 

@@ -57,7 +57,8 @@ usage: keel [--root DIR] <command> [args]
   init --name N --stack S      turn an empty repository into a keel project
   adopt [--stack S]            bring keel into an existing project (legacy list)
   new <type> <slug> [--light]  open a card from the template
-  status [--all]               cards by status
+  status [--all] [--worktrees] cards by status, with each active card's handoff;
+                               files another worktree changes too
   lint [card…]                 card structure, bound checks, finished-card evidence
   freeze-check [card…]         done-definitions unchanged since the freeze point
   verify-red <card> [--at REV] [--repeat N] [--no-green]
@@ -75,10 +76,15 @@ usage: keel [--root DIR] <command> [args]
   replay [card…] [--since REV] [--strict]
                                re-apply every injected fault to HEAD: its tests
                                must still go red
+  sync [--remote R] [--push | --fetch]
+                               share evidence (refs/keel/*) through a remote
+  ci [--base REV] [--no-fetch] judge a pushed branch: fast checks at HEAD, and
+                               every card finishing since REV on its own commit
   check-docs                   map size, links, registries, decisions, glossary
   check-boundaries             regex boundary rules
   mutate [--base B]            the configured diff-scoped mutation tool
-  hook pre-commit|commit-msg F the git hooks
+  hook pre-commit|pre-push|commit-msg F
+                               the git hooks
   version
 `
 
@@ -227,10 +233,11 @@ func dispatch(root, cmd string, args []string, stdout, stderr io.Writer) error {
 		return NewCard(root, cfg, pos[0], pos[1], *light, stdout)
 	case "status":
 		all := fs.Bool("all", false, "include done cards")
+		wts := fs.Bool("worktrees", false, "list every worktree: ahead/behind trunk, uncommitted paths, active cards")
 		if _, err := parse(fs, args); err != nil {
 			return err
 		}
-		return Status(root, cfg, *all, stdout)
+		return Status(root, cfg, *all, *wts, stdout)
 	case "lint":
 		pos, err := parse(fs, args)
 		if err != nil {
@@ -305,6 +312,21 @@ func dispatch(root, cmd string, args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		return Replay(root, cfg, pos, replayOpts{since: *since, strict: *strict}, stdout)
+	case "sync":
+		remote := fs.String("remote", "", "remote to exchange evidence with (default sync.remote, origin)")
+		push := fs.Bool("push", false, "only publish and push")
+		fetch := fs.Bool("fetch", false, "only fetch")
+		if _, err := parse(fs, args); err != nil {
+			return err
+		}
+		return Sync(root, cfg, syncOpts{remote: *remote, push: *push, pull: *fetch}, stdout)
+	case "ci":
+		base := fs.String("base", "", "first commit not checked (default: merge base with guard.base)")
+		noFetch := fs.Bool("no-fetch", false, "do not fetch evidence from sync.remote first")
+		if _, err := parse(fs, args); err != nil {
+			return err
+		}
+		return CI(root, cfg, ciOpts{base: *base, noFetch: *noFetch}, stdout)
 	case "check-docs":
 		return CheckDocs(root, cfg, stdout)
 	case "check-boundaries":
@@ -317,7 +339,7 @@ func dispatch(root, cmd string, args []string, stdout, stderr io.Writer) error {
 		return Mutate(root, cfg, *base, stdout)
 	case "hook":
 		if len(args) == 0 {
-			return usagef("usage: keel hook pre-commit | commit-msg <file>")
+			return usagef("usage: keel hook pre-commit | pre-push <remote> <url> | commit-msg <file>")
 		}
 		switch args[0] {
 		case "pre-commit":
@@ -341,6 +363,14 @@ func dispatch(root, cmd string, args []string, stdout, stderr io.Writer) error {
 			if len(failed) > 0 {
 				return failf("pre-commit: %s failed", strings.Join(failed, ", "))
 			}
+			return nil
+		case "pre-push":
+			// git passes <remote name> <url>; the refs being pushed on stdin.
+			remote := cfg.Sync.Remote
+			if len(args) > 1 && args[1] != "" {
+				remote = args[1]
+			}
+			PrePush(root, cfg, remote, os.Stdin, stderr)
 			return nil
 		case "commit-msg":
 			if len(args) != 2 {

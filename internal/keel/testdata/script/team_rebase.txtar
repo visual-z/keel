@@ -1,0 +1,54 @@
+# A closing first pushed after its branch was rebased: trunk deleted a
+# tracked file after the gate ran. That file is a real difference between
+# the tested tree and the closing, not a scratch file to leave out, so the
+# published change is the card's own and CI accepts the rebased closing.
+mkdir proj
+cd proj
+repo
+exec keel adopt
+exec sh -c 'echo map > AGENTS.md && echo keep > extra.txt'
+commit 'chore: adopt keel'
+exec git init -q --bare -b main $WORK/remote.git
+exec git remote add origin $WORK/remote.git
+exec git push -q origin main
+
+exec git checkout -q -b feat
+cp $WORK/chore.md docs/tasks/chore-a.md
+commit 'docs(tasks): open chore-a'
+exec sh -c 'sed -i.bak "s/status: doing/status: done/" docs/tasks/chore-a.md && rm docs/tasks/chore-a.md.bak'
+exec keel gate --record docs/tasks/chore-a.md
+exec git add docs/tasks/chore-a.md
+exec git commit -q -m 'chore: close chore-a'
+
+exec git checkout -q main
+exec git rm -q extra.txt
+exec git commit -q --no-verify -m 'chore: trunk drops extra'
+exec git push -q origin main
+exec git checkout -q feat
+exec git rebase -q main
+exec git push -q origin feat
+! stderr 'not published'
+exec sh -c 'git --git-dir=$WORK/remote.git ls-tree -r --name-only $(git --git-dir=$WORK/remote.git for-each-ref --format="%(objectname)" refs/keel/closed/)'
+stdout '^extra.txt$'
+
+cd $WORK
+exec git clone -q --no-local remote.git clone
+cd clone
+exec git checkout -q feat
+exec keel ci
+stdout 'ci: 1 closing\(s\) since merge base with main, 0 with problems'
+
+-- chore.md --
+---
+type: chore
+status: doing
+weight: light
+created: 2026-01-01
+---
+## 问题
+x
+## 完成定义
+- **D1** x
+  - 检：test `adds_two`
+## 证据
+RED: none — process only

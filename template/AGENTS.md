@@ -8,7 +8,7 @@
 
 ## 会话开始
 
-1. 读 `docs/PROGRESS.md` 最上面一条，`git log --oneline -15`，`keel status`。
+1. `keel status`（进行中的卡和各自的「交接」；与其他 worktree 改到同一批文件时会提示），`git log --oneline -15`。
 2. 动手前跑一次 `keel gate`，确认起点是绿的；起点就红，先报告，不要在红的基线上叠改动。
 3. 找到当前的卡；没有卡就先开卡（见下文「任务卡」）。
 
@@ -61,7 +61,7 @@
 - **同一错误第二次出现：** 能机械化就写成检查；不能的，在 `docs/PLAYBOOK.md` 对应主题下补一条「一句话 + 判据」，不写事故叙述。
 - **新术语先进 `CONTEXT.md`**，再用于代码、文案、协议字段。
 - **提交只暂存显式路径**，提交前 `git status --short` 逐个核对；Conventional Commits，祈使句写 why。
-- **会话收尾。** 仓库干净、可构建；`docs/PROGRESS.md` 最上面追加：做了什么 / 卡在哪 / 下一步。
+- **会话收尾。** 仓库干净、可构建；当前卡的 `## 交接` 覆盖成最新一条：做了什么 / 卡在哪 / 下一步。
 
 ## 任务卡
 
@@ -93,4 +93,4 @@
 | 专题操作规则 | `docs/PLAYBOOK.md` |
 | 卡片格式与 keel 命令 | `docs/KEEL.md` |
 | 已登记的不变量 / 可复用的验证夹具 | `docs/INVARIANTS.md` / `docs/FIXTURES.md` |
-| 接续上一个会话 | `docs/PROGRESS.md` |
+| 接续上一个会话 | `keel status`，当前卡的 `## 交接` |

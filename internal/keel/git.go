@@ -186,20 +186,15 @@ func FirstCommitted(root, rel string) (sha, text string, ok bool, err error) {
 		return "", "", false, nil
 	}
 	shas := strings.Fields(out)
-	sha = shas[len(shas)-1]
-	text, good = gitShow(root, sha, rel)
+	return frozenText(root, shas[len(shas)-1], rel)
+}
+
+func frozenText(root, sha, rel string) (string, string, bool, error) {
+	text, good := gitShow(root, sha, rel)
 	if !good {
 		return sha, "", true, failf("%s: cannot read it at its freeze commit %s", rel, sha[:12])
 	}
 	return sha, text, true, nil
-}
-
-func gitShow(root, sha, path string) (string, bool) {
-	r, err := Run(root, nil, 0, "", "git", "show", sha+":"+path)
-	if err != nil || r.Code != 0 {
-		return "", false
-	}
-	return r.Stdout, true
 }
 
 // tempIndex is a path for a private index file inside the git directory,

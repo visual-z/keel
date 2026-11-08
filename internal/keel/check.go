@@ -24,6 +24,7 @@ func lint(root string, cfg *Config, cards []string, staged bool, w io.Writer) er
 		paths = CardPaths(root, cfg)
 	}
 	failed := 0
+	at := upcoming(root, cfg, staged)
 	for _, p := range paths {
 		card, err := LoadCard(root, p)
 		if err != nil {
@@ -37,7 +38,7 @@ func lint(root string, cfg *Config, cards []string, staged bool, w io.Writer) er
 				probs = append(probs, fmt.Sprintf("`gate: %s` names a tier no gate step has; declared: %s", t, orStr(strings.Join(cfg.Tiers(), ", "), "none")))
 			}
 		}
-		probs = append(probs, closingProblems(root, cfg, card, staged)...)
+		probs = append(probs, at.judge(card)...)
 		if len(probs) > 0 {
 			failed++
 			fmt.Fprintf(w, "FAIL  %s\n", card.Rel)
@@ -118,13 +119,14 @@ func freezeCheck(root string, cfg *Config, cards []string, staged bool, w io.Wri
 			}
 		}
 	}
+	fp := newFreezePoints(root)
 	for _, p := range paths {
 		card, err := LoadCard(root, p)
 		if err != nil {
 			return err
 		}
 		status, weight := card.Meta["status"], card.Meta["weight"]
-		sha, old, ok, err := FirstCommitted(root, card.Rel)
+		sha, old, ok, err := fp.FirstCommitted(card.Rel)
 		if err != nil {
 			return err
 		}

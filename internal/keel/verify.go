@@ -290,7 +290,7 @@ func AuditRed(root string, cfg *Config, retain, asJSON bool, w io.Writer) error 
 		}
 		hint := ""
 		if rep.Unretained > 0 && !retain {
-			hint = " (run audit-red --retain)"
+			hint = " (run audit-red --retain; in a fresh clone, `keel sync --fetch` brings the retained ones)"
 		}
 		fmt.Fprintf(w, "audit-red: %d claim(s), %d commit(s), %d retained, %d unretained%s; tests not re-run (use verify-red)\n",
 			rep.Claims, rep.Commits, rep.Retained, rep.Unretained, hint)

@@ -1,0 +1,57 @@
+# A RED claim can name a private snapshot that no branch contains. Its
+# commit and the verification record reach a teammate's clone through the
+# shared evidence, so CI there can check the claim was verified.
+mkdir proj
+cd proj
+repo
+exec keel adopt
+exec sh -c 'echo map > AGENTS.md'
+commit 'chore: adopt keel'
+exec git init -q --bare -b main $WORK/remote.git
+exec git remote add origin $WORK/remote.git
+exec git push -q origin main
+
+exec git checkout -q -b fix
+exec sh -c 'sed -i.bak "s/adds_two 4/adds_two 5/" tests/cases.sh && rm tests/cases.sh.bak'
+exec keel snapshot tests/cases.sh
+cp stdout snap.txt
+exec sh -c 'sed "s/SNAP/$(cat snap.txt)/" $WORK/fix.tmpl > docs/tasks/fix-two.md'
+exec git add docs/tasks/fix-two.md tests/cases.sh
+exec git commit -q --no-verify -m 'test: pin adds_two at five'
+setvalue 5
+exec keel verify-red docs/tasks/fix-two.md
+exec sh -c 'sed -i.bak "s/status: doing/status: done/" docs/tasks/fix-two.md && rm docs/tasks/fix-two.md.bak'
+exec keel gate --record docs/tasks/fix-two.md
+exec git add calc.txt docs/tasks/fix-two.md
+exec git commit -q -m 'fix: two adds to five'
+exec git push -q origin fix
+
+cd $WORK
+exec git clone -q --no-local remote.git clone
+cd clone
+exec git checkout -q fix
+exec sh -c '! git cat-file -e $(cat $WORK/proj/snap.txt)'
+exec keel ci
+stdout 'ci: 1 closing\(s\) since merge base with main, 0 with problems'
+exec sh -c 'git cat-file -e $(cat $WORK/proj/snap.txt)'
+exec keel audit-red
+
+# Without the verification record the claim does not count.
+exec sh -c 'git for-each-ref --format="delete %(refname)" refs/keel/verified/ | git update-ref --stdin'
+! exec keel ci --no-fetch
+stdout 'claims never verified'
+
+-- fix.tmpl --
+---
+type: fix
+status: doing
+weight: light
+created: 2026-01-01
+---
+## 问题
+x
+## 完成定义
+- **D1** adds to five.
+  - 检：test `adds_two`
+## 证据
+RED: SNAP adds_two  # D1
