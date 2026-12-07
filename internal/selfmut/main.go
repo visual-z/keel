@@ -175,6 +175,10 @@ var mutants = []mutant{
 	{"download checksum unchecked", "toolchain.go", "hex.EncodeToString(got[:]) != want {", "hex.EncodeToString(got[:]) == \"\" {"},
 	{"switch loops", "toolchain.go", "\tif os.Getenv(switchedEnv) != \"\" {", "\tif false {"},
 	{"output race", "util.go", "\tw.mu.Lock()\n\tdefer w.mu.Unlock()\n", ""},
+	// worktree management
+	{"worktree clean removes without apply", "worktrees.go", "\tif !apply {\n\t\tfor _, wt := range removable {", "\tif false {\n\t\tfor _, wt := range removable {"},
+	{"worktree clean removes locked", "worktrees.go", "\t\tcase wt.merged && !wt.locked:\n\t\t\tremovable = append(removable, wt)", "\t\tcase wt.merged:\n\t\t\tremovable = append(removable, wt)"},
+	{"worktree add allows escaping seed", "worktrees.go", "\t\t\tif clean == \".\" || filepath.IsAbs(clean) || strings.HasPrefix(clean, \"..\") {", "\t\t\tif false {"},
 }
 
 func main() {

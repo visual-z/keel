@@ -42,6 +42,10 @@ cmd = ["keel", "freeze-check"]
 [guard]
 base = "main"
 
+# Optional: paths to copy-on-write clone when running `keel worktree add`.
+# [worktree]
+# seed = ["target"]
+
 [docs]
 agents_max_lines = 150     # AGENTS.md 是地图不是百科；超了就把细节下沉或机械化
 playbook_max_rules = 120   # 规则只增不减会撞墙；超了就合并或改写成检查

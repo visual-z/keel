@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -161,7 +163,7 @@ func worktreeStatus(root string, cfg *Config, all bool, w io.Writer) {
 			case wt.missing:
 				fmt.Fprintf(w, "%s %s: directory missing (`git worktree prune` forgets it)\n", mark, wt.label(root))
 				continue
-			case wt.merged:
+			case wt.merged && !wt.locked:
 				removable = append(removable, wt.path)
 			}
 			state := fmt.Sprintf("+%d -%d, %d uncommitted", wt.ahead, wt.behind, wt.dirty)
@@ -178,13 +180,17 @@ func worktreeStatus(root string, cfg *Config, all bool, w io.Writer) {
 			fmt.Fprintf(w, "%s %s %s%s\n", mark, wt.label(root), state, cards)
 		}
 		if len(removable) > 0 {
-			fmt.Fprintf(w, "  %d worktree(s) are merged and clean; remove one with `git worktree remove <path>` (its .keel/cache goes with it)\n", len(removable))
+			fmt.Fprintf(w, "  %d worktree(s) are merged and clean; review with `keel worktree clean` or remove with `keel worktree clean --apply`\n", len(removable))
 		}
 	}
 	if me == nil || me.missing {
 		return
 	}
+	var cleanCount int
 	for _, wt := range wts {
+		if wt.merged && !wt.locked && !wt.missing {
+			cleanCount++
+		}
 		if wt == me || wt.missing || wt.merged {
 			continue
 		}
@@ -192,4 +198,193 @@ func worktreeStatus(root string, cfg *Config, all bool, w io.Writer) {
 			fmt.Fprintf(w, "overlap: %s also changes %s (%d file(s)); one of you will merge the other's change\n", wt.label(root), firstFive(both), len(both))
 		}
 	}
+	if !all && cleanCount > 0 {
+		fmt.Fprintf(w, "worktrees: %d merged and clean; review with `keel worktree clean`\n", cleanCount)
+	}
+}
+
+func keepReason(wt *worktree) string {
+	var reasons []string
+	if wt.locked {
+		reasons = append(reasons, "locked")
+	}
+	if !wt.countsKnown {
+		reasons = append(reasons, "base unknown")
+	}
+	if wt.ahead > 0 {
+		reasons = append(reasons, fmt.Sprintf("+%d ahead", wt.ahead))
+	}
+	if wt.dirty > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d uncommitted", wt.dirty))
+	}
+	if len(reasons) == 0 {
+		return "active"
+	}
+	return strings.Join(reasons, ", ")
+}
+
+// WorktreeClean lists secondary worktrees that are merged into trunk and clean
+// (dry run by default), and with apply removes them via `git worktree remove`
+// (never --force) and prunes missing entries. Locked, dirty, unmerged, current,
+// and main worktrees are never removed.
+func WorktreeClean(root string, cfg *Config, apply, deleteBranch bool, w io.Writer) error {
+	wts := listWorktrees(root)
+	var removable, missing, kept []*worktree
+	for _, wt := range wts {
+		wt.inspect(root, cfg)
+		if wt.main || wt.current {
+			continue
+		}
+		switch {
+		case wt.missing:
+			missing = append(missing, wt)
+		case wt.merged && !wt.locked:
+			removable = append(removable, wt)
+		default:
+			kept = append(kept, wt)
+		}
+	}
+	if len(removable) == 0 && len(missing) == 0 {
+		fmt.Fprintln(w, "worktrees: nothing to clean")
+		for _, wt := range kept {
+			fmt.Fprintf(w, "keep          %s (%s)\n", wt.label(root), keepReason(wt))
+		}
+		return nil
+	}
+	if !apply {
+		for _, wt := range removable {
+			extra := ""
+			if deleteBranch && wt.branch != "" {
+				extra = ", delete branch " + wt.branch
+			}
+			fmt.Fprintf(w, "would remove  %s (merged and clean%s)\n", wt.label(root), extra)
+		}
+		for _, wt := range missing {
+			fmt.Fprintf(w, "would prune   %s (directory missing)\n", wt.label(root))
+		}
+		for _, wt := range kept {
+			fmt.Fprintf(w, "keep          %s (%s)\n", wt.label(root), keepReason(wt))
+		}
+		cmd := "keel worktree clean --apply"
+		if deleteBranch {
+			cmd += " --delete-branch"
+		}
+		fmt.Fprintf(w, "dry run — nothing removed; run `%s` to apply\n", cmd)
+		return nil
+	}
+	for _, wt := range kept {
+		fmt.Fprintf(w, "keep          %s (%s)\n", wt.label(root), keepReason(wt))
+	}
+	var errs []string
+	for _, wt := range removable {
+		if _, out, ok := GitIn(root, "", nil, "worktree", "remove", wt.path); !ok {
+			errs = append(errs, fmt.Sprintf("%s: %s", wt.label(root), strings.TrimSpace(out)))
+			continue
+		}
+		fmt.Fprintf(w, "removed       %s\n", wt.label(root))
+		if deleteBranch && wt.branch != "" {
+			if _, out, ok := GitIn(root, "", nil, "branch", "-d", wt.branch); ok {
+				fmt.Fprintf(w, "deleted       branch %s\n", wt.branch)
+			} else {
+				fmt.Fprintf(w, "kept          branch %s (%s)\n", wt.branch, strings.TrimSpace(out))
+			}
+		}
+	}
+	if len(missing) > 0 {
+		if _, out, ok := GitIn(root, "", nil, "worktree", "prune"); !ok {
+			errs = append(errs, fmt.Sprintf("prune: %s", strings.TrimSpace(out)))
+		} else {
+			fmt.Fprintf(w, "pruned        %d missing worktree(s)\n", len(missing))
+		}
+	}
+	if len(errs) > 0 {
+		return failf("worktree clean: %s", strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+type worktreeAddOpts struct {
+	branch string
+	seed   []string
+	noSeed bool
+}
+
+// WorktreeAdd creates a git worktree and optionally seeds configured paths
+// from the current worktree using copy-on-write cloning (APFS clonefile on
+// macOS, reflink on Linux). It never falls back to a full byte copy so it
+// cannot silently multiply disk usage on filesystems without CoW support.
+func WorktreeAdd(root string, cfg *Config, path, rev string, o worktreeAddOpts, w io.Writer) error {
+	var seeds []string
+	if !o.noSeed {
+		raw := cfg.Worktree.Seed
+		if len(o.seed) > 0 {
+			raw = o.seed
+		}
+		for _, relPath := range raw {
+			clean := filepath.Clean(relPath)
+			if clean == "." || filepath.IsAbs(clean) || strings.HasPrefix(clean, "..") {
+				return failf("worktree add: seed path %q must be relative to the repository root", relPath)
+			}
+			seeds = append(seeds, clean)
+		}
+	}
+	dstPath := path
+	if !filepath.IsAbs(dstPath) {
+		dstPath = filepath.Join(root, dstPath)
+	}
+	gitArgs := []string{"worktree", "add"}
+	if o.branch != "" {
+		gitArgs = append(gitArgs, "-b", o.branch)
+	}
+	gitArgs = append(gitArgs, dstPath)
+	if rev != "" {
+		gitArgs = append(gitArgs, rev)
+	}
+	if _, out, ok := GitIn(root, "", nil, gitArgs...); !ok {
+		return failf("worktree add: %s", strings.TrimSpace(out))
+	}
+	fmt.Fprintf(w, "created       %s\n", path)
+	for _, clean := range seeds {
+		src := filepath.Join(root, clean)
+		dst := filepath.Join(dstPath, clean)
+		if !exists(src) {
+			fmt.Fprintf(w, "skip seed     %s (not present in source worktree)\n", clean)
+			continue
+		}
+		if exists(dst) {
+			fmt.Fprintf(w, "skip seed     %s (already exists in new worktree)\n", clean)
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			fmt.Fprintf(w, "skip seed     %s (%v)\n", clean, err)
+			continue
+		}
+		if err := cloneCoW(src, dst); err != nil {
+			_ = os.RemoveAll(dst)
+			fmt.Fprintf(w, "skip seed     %s (%v)\n", clean, err)
+			continue
+		}
+		fmt.Fprintf(w, "seeded        %s (copy-on-write)\n", clean)
+	}
+	return nil
+}
+
+func cloneCoW(src, dst string) error {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("cp", "-c", "-R", src, dst)
+	case "linux":
+		cmd = exec.Command("cp", "--reflink=always", "-a", src, dst)
+	default:
+		return fmt.Errorf("copy-on-write clone is not supported on %s", runtime.GOOS)
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg == "" {
+			msg = err.Error()
+		}
+		return fmt.Errorf("copy-on-write clone unavailable: %s", msg)
+	}
+	return nil
 }

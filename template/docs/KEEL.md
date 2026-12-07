@@ -33,7 +33,9 @@ go install github.com/visual-z/keel/cmd/keel@v1.3.0      # 有 Go 工具链时
 | `init --name N --stack S` | 在空仓库里写入模板、`keel.toml`（预设 S）、`mise.toml`，启用 `.githooks` | — |
 | `adopt [--stack S]` | 已有项目接入：只补缺的文件（`keel.toml`、卡模板、hooks），把现存的不合规卡写进存量清单（只写一次） | — |
 | `new <type> <slug> [--light]` | 从模板开卡，填好类型、日期和基线 commit | — |
-| `status [--all] [--worktrees]` | 按状态列出卡；进行中（doing、blocked）的卡显示其 `## 交接` 的前三行；有别的 worktree 改到同样的文件时各给一行提示。`--worktrees` 列出每个 worktree：领先/落后主干、未提交的路径数、它改动的进行中的卡，并标出已合并且干净、可以删掉的（只列出，从不删除） | — |
+| `status [--all] [--worktrees]` | 按状态列出卡；进行中（doing、blocked）的卡显示其 `## 交接` 的前三行；有别的 worktree 改到同样的文件或有已合并且干净的 worktree 时各给一行提示。`--worktrees` 列出每个 worktree：领先/落后主干、未提交的路径数、它改动的进行中的卡，并标出已合并且干净、可以删掉的（只列出，从不删除） | — |
+| `worktree add <路径> [rev] [-b 分支] [--seed p1,p2 \| --no-seed]` | 新建 worktree，并按需对 `[worktree] seed`（或 `--seed`）指定的相对路径做写时复制克隆（macOS APFS / Linux reflink；不支持时跳过，绝不退化为全量拷贝） | 路径逃逸仓库根，或 `git worktree add` 失败 |
+| `worktree clean [--apply] [--delete-branch]` | 默认只做干跑，列出已合并且干净、未加锁的辅助 worktree 与失效记录并给出建议；加 `--apply` 才执行 `git worktree remove`（不用 `--force`）与 `git worktree prune`，`--delete-branch` 顺带用 `git branch -d` 删除已合并分支 | 某个待删 worktree 无法安全移除 |
 | `lint [卡…]` | 卡的结构：front matter、必需的节、每条 `D<n>` 都绑定了检查、状态与证据一致 | 卡的格式不合格，或者声称完成但缺少证据 |
 | `freeze-check [卡…]` | 拿当前完成定义和开卡提交（冻结点）比较；存量清单只减不增 | 完成定义被悄悄改动或删除 |
 | `verify-red <卡> [--at REV] [--repeat N] [--no-green]` | 在临时 worktree 里重跑每条 `RED:` 和每个 `keel-inject`，必须红；再在工作树里重跑，必须绿。全部通过才在 `refs/keel/verified/` 下留一条验证记录 | 测试不在测它声称的东西 |
@@ -256,7 +258,7 @@ keel 的证据都是 `refs/keel/` 下的 ref。git 默认只推送和拉取分�
 - **rebase 之后。** rebase 和 squash 都不跑 pre-commit，收尾的树也就不再是被测的树。默认判定**改动等价**：分支自离开主干起的 diff，去掉行号和 blob id 之后与 gate 测过的完全相同（`git cherry` 认 rebase 过的提交也是这个思路；空白照算，缩进在 Python、YAML、Makefile 里就是代码），回执就仍然成立。解决过冲突、改过代码、或者主干改到了离你的改动三行以内，改动就不同，需要重跑 gate。**直接在主干上收尾的卡**不适用这一条，仍要求树逐字相同：在主干上，「别人往主干提交了」和「自己又提交了没测过的代码」分不出来。要求处处逐字相同就设 `[gate] exact_tree = true`。CI 以 `--base` 那个提交作为主干：分支合并之后，它的提交也在主干分支上了。
 - **交接。** 会话交接写在卡的 `## 交接`（只留最新一条），不写进所有分支都在顶部追加的 `docs/PROGRESS.md`。卡是 markdown，改它不会让回执过期。`keel init` 的 `.gitattributes` 给 `docs/PROGRESS.md` 设了 `merge=union`；已有项目要用，自己加这一行。
 - **决策编号。** 新决策用短 slug 当编号（`ref-sync`），只要求唯一；两条分支各加一条不会撞号。已有的数字编号不动，仍须递增。
-- **worktree。** 一个 agent 一个 worktree 一个分支；主 checkout 只用来合并。`keel status` 会提示和别的 worktree 改到同一批文件。缓存与依赖由各个项目自己的工具管理，keel 不在 worktree 之间共享它们：不同的锁文件共用一份依赖会装错，cargo 共用 target 目录会互相加锁。合并且干净的 worktree 由 `keel status --worktrees` 列出，删除由人来做。
+- **worktree。** 一个 agent 一个 worktree 一个分支；主 checkout 只用来合并。`keel status` 会提示和别的 worktree 改到同一批文件，也会提示存在已合并且干净的 worktree。缓存与依赖由各个项目自己的工具管理，keel 不在 worktree 之间共享它们：不同的锁文件共用一份依赖会装错，cargo 共用 target 目录会互相加锁。需要预热新 worktree 时，可以在 `keel.toml` 配置 `[worktree] seed = ["..."]`（或用 `keel worktree add --seed ...`）按写时复制克隆各自独立的副本；合并后用 `keel worktree clean` 审阅建议清单，确认无误再加 `--apply` 移除。
 
 ## 在已有项目中采用
 

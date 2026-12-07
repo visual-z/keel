@@ -62,6 +62,7 @@ keel new feat skeleton
 | `ci [--base REV]` | 「进了分支的东西都被证明过，无论是谁推的」：托管平台上的合并、squash、rebase 和 `--no-verify` 都不跑 hook，所以 CI 把 REV..HEAD 里每张收尾的卡，用和 hook 相同的规则，在它收尾的提交上判定一次，依据是 `keel sync` 共享出来的证据。分支 rebase 到更新的主干后，只要它自己的 diff 除了行号以外与测过的完全相同（思路同 `git cherry`，但空白照算），回执仍然成立；解决过冲突或改过任何代码就要重跑 gate；直接在主干上收尾的卡仍要求恰好是测过的树。不重跑测试。 |
 | `sync` | 证据是 git ref，git 默认不推也不拉。`sync`（以及从不阻止推送的 pre-push hook）交换可以公开的几类：验证记录、保留的 RED commit、故障来源，以及每张收尾的卡一条收尾记录；push 只推被推送的卡引用到的那些。收尾记录是被测的树去掉 gate 运行时恰好未被跟踪的文件，所以项目历史以外的内容不会离开本机。共享的 ref 按内容命名，队友之间不需要合并。 |
 | `status [--worktrees]` | 进行中的卡各自的交接（写在卡里，而不是所有分支都在追加的日志里）；别的 worktree 也在改的文件；`--worktrees` 列出每个 worktree，并标出已合并且干净的。从不删除任何东西。 |
+| `worktree add\|clean` | `add <路径> [rev] [-b 分支] [--seed p1,p2 \| --no-seed]` 新建 worktree，并按需以写时复制（CoW）克隆 `[worktree] seed` 配置的路径（不支持 CoW 时跳过，绝不退化为全量拷贝）。`clean [--apply] [--delete-branch]` 默认仅干跑列出已合并且干净、未加锁的 worktree 供审阅；加 `--apply` 才安全移除（不用 `--force`）。 |
 | `lint`、`check-docs`、`check-boundaries` | 卡的结构与证据；文档预算、链接、地图里的过期路径、决策编号唯一、注册表、词表；正则级的架构边界。 |
 
 keel 认的是**测试的输出格式，而不是具体工具**：能用结构化输出（`go test -json`、JUnit XML）就不解析文本，只有在没有稳定结构化格式的地方（cargo、bun）才解析文本。完整手册见 [template/docs/KEEL.md](template/docs/KEEL.md)。

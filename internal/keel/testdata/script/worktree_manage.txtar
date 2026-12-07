@@ -1,0 +1,79 @@
+# `keel worktree clean` suggests removal by default (dry run) and only removes
+# merged, clean, unlocked secondary worktrees when `--apply` is given.
+# `keel worktree add` creates a worktree and optionally CoW-clones configured
+# relative paths without guessing any stack directory.
+repo
+exec keel adopt
+exec sh -c 'echo map > AGENTS.md'
+exec sh -c 'printf "build_cache/\n" >> .gitignore'
+commit 'chore: adopt keel'
+
+# Create four secondary worktrees:
+# - wt-clean: merged and clean (contains gitignored build_cache/)
+# - wt-dirty: has an uncommitted file
+# - wt-ahead: has an unmerged commit
+# - wt-locked: merged and clean, but locked
+# - wt-missing: directory deleted manually (prunable)
+exec git worktree add -q .home/wt-clean -b feat-clean
+exec sh -c 'mkdir -p .home/wt-clean/build_cache && echo cached > .home/wt-clean/build_cache/out'
+exec git worktree add -q .home/wt-dirty -b feat-dirty
+exec sh -c 'echo wip > .home/wt-dirty/wip.txt'
+exec git worktree add -q .home/wt-ahead -b feat-ahead
+exec sh -c 'cd .home/wt-ahead && echo ahead > ahead.txt && git add ahead.txt && git commit -q -m "feat: ahead"'
+exec git worktree add -q .home/wt-locked -b feat-locked
+exec git worktree lock .home/wt-locked
+exec git worktree add -q .home/wt-missing -b feat-missing
+rm .home/wt-missing
+
+# Plain `keel status` gives a gentle hint without removing anything.
+exec keel status
+stdout 'worktrees: 1 merged and clean; review with `keel worktree clean`'
+exists .home/wt-clean/calc.txt
+
+# Default `keel worktree clean` is a dry run: suggests, never deletes.
+exec keel worktree clean
+stdout 'would remove  .home/wt-clean \[feat-clean\] \(merged and clean\)'
+stdout 'would prune   .home/wt-missing \[feat-missing\] \(directory missing\)'
+stdout 'keep          .home/wt-dirty \[feat-dirty\] \(1 uncommitted\)'
+stdout 'keep          .home/wt-ahead \[feat-ahead\] \(\+1 ahead\)'
+stdout 'keep          .home/wt-locked \[feat-locked\] \(locked\)'
+stdout 'dry run — nothing removed'
+exists .home/wt-clean/calc.txt
+
+# `--apply --delete-branch` removes only the merged, clean, unlocked worktree,
+# deletes its merged branch, prunes the missing entry, and preserves the rest.
+exec keel worktree clean --apply --delete-branch
+stdout 'removed       .home/wt-clean \[feat-clean\]'
+stdout 'deleted       branch feat-clean'
+stdout 'pruned        1 missing worktree\(s\)'
+! exists .home/wt-clean
+exists .home/wt-dirty/wip.txt
+exists .home/wt-ahead/ahead.txt
+exists .home/wt-locked/calc.txt
+! exec git rev-parse --verify refs/heads/feat-clean
+
+# Running clean again finds nothing left to remove.
+exec keel worktree clean
+stdout 'worktrees: nothing to clean'
+
+# `keel worktree add` rejects escaping seed paths before creating the worktree.
+! exec keel worktree add .home/wt-bad -b feat-bad --seed ../outside
+stderr 'must be relative to the repository root'
+! exists .home/wt-bad
+
+# `--seed` and `--no-seed` are mutually exclusive.
+! exec keel worktree add .home/wt-bad -b feat-bad --seed build_cache --no-seed
+stderr 'exclusive'
+
+# `keel worktree add` creates a worktree and honours `--no-seed` and `--seed`.
+exec sh -c 'mkdir -p build_cache && echo seeded-data > build_cache/blob'
+exec keel worktree add .home/wt-noseed -b feat-noseed --no-seed
+stdout 'created       .home/wt-noseed'
+exists .home/wt-noseed/calc.txt
+! exists .home/wt-noseed/build_cache/blob
+
+exec keel worktree add .home/wt-seeded -b feat-seeded --seed build_cache
+stdout 'created       .home/wt-seeded'
+exists .home/wt-seeded/calc.txt
+[darwin] stdout 'seeded        build_cache \(copy-on-write\)'
+[darwin] exists .home/wt-seeded/build_cache/blob

@@ -59,6 +59,10 @@ usage: keel [--root DIR] <command> [args]
   new <type> <slug> [--light]  open a card from the template
   status [--all] [--worktrees] cards by status, with each active card's handoff;
                                files another worktree changes too
+  worktree add <path> [rev] [-b B] [--seed p1,p2 | --no-seed]
+                               create a worktree, optionally CoW-cloning configured paths
+  worktree clean [--apply] [--delete-branch]
+                               list merged, clean worktrees; --apply removes them
   lint [card…]                 card structure, bound checks, finished-card evidence
   freeze-check [card…]         done-definitions unchanged since the freeze point
   verify-red <card> [--at REV] [--repeat N] [--no-green]
@@ -238,6 +242,47 @@ func dispatch(root, cmd string, args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		return Status(root, cfg, *all, *wts, stdout)
+	case "worktree":
+		if len(args) == 0 {
+			return usagef("usage: keel worktree add|clean …")
+		}
+		switch args[0] {
+		case "add":
+			wfs := newFlags("worktree add", stderr)
+			branch := wfs.String("b", "", "create a new branch at the worktree")
+			seedFlag := wfs.String("seed", "", "comma-separated repo-relative paths to CoW-clone (overrides [worktree] seed)")
+			noSeed := wfs.Bool("no-seed", false, "skip seeding even when [worktree] seed is set")
+			pos, err := parse(wfs, args[1:])
+			if err != nil {
+				return err
+			}
+			if len(pos) < 1 || len(pos) > 2 {
+				return usagef("usage: keel worktree add <path> [rev] [-b BRANCH] [--seed p1,p2 | --no-seed]")
+			}
+			if *seedFlag != "" && *noSeed {
+				return usagef("--seed and --no-seed are exclusive")
+			}
+			var seeds []string
+			for _, s := range strings.Split(*seedFlag, ",") {
+				if s = strings.TrimSpace(s); s != "" {
+					seeds = append(seeds, s)
+				}
+			}
+			rev := ""
+			if len(pos) == 2 {
+				rev = pos[1]
+			}
+			return WorktreeAdd(root, cfg, pos[0], rev, worktreeAddOpts{branch: *branch, seed: seeds, noSeed: *noSeed}, stdout)
+		case "clean":
+			wfs := newFlags("worktree clean", stderr)
+			apply := wfs.Bool("apply", false, "remove merged, clean worktrees and prune missing ones")
+			delBranch := wfs.Bool("delete-branch", false, "also delete each removed worktree's merged branch (git branch -d)")
+			if _, err := parse(wfs, args[1:]); err != nil {
+				return err
+			}
+			return WorktreeClean(root, cfg, *apply, *delBranch, stdout)
+		}
+		return usagef("unknown worktree subcommand %q; usage: keel worktree add|clean …", args[0])
 	case "lint":
 		pos, err := parse(fs, args)
 		if err != nil {

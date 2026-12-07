@@ -23,6 +23,7 @@ type Config struct {
 	Docs     DocsSection
 	Mutate   MutateSection
 	Sync     SyncSection
+	Worktree WorktreeSection
 	Boundary BoundarySection
 }
 
@@ -152,6 +153,14 @@ type SyncSection struct {
 
 type MutateSection struct {
 	Command []string `toml:"command"`
+}
+
+// WorktreeSection configures `keel worktree add`. keel never guesses stack
+// directories (such as target/ or node_modules/); a project opts in here.
+type WorktreeSection struct {
+	// Seed lists repo-relative directories or files to copy-on-write clone
+	// from the current worktree into a newly created one.
+	Seed []string `toml:"seed"`
 }
 
 type BoundarySection struct {
