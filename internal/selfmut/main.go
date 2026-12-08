@@ -179,6 +179,8 @@ var mutants = []mutant{
 	{"worktree clean removes without apply", "worktrees.go", "\tif !apply {\n\t\tfor _, wt := range removable {", "\tif false {\n\t\tfor _, wt := range removable {"},
 	{"worktree clean removes locked", "worktrees.go", "\t\tcase wt.merged && !wt.locked:\n\t\t\tremovable = append(removable, wt)", "\t\tcase wt.merged:\n\t\t\tremovable = append(removable, wt)"},
 	{"worktree add allows escaping seed", "worktrees.go", "\t\t\tif clean == \".\" || filepath.IsAbs(clean) || strings.HasPrefix(clean, \"..\") {", "\t\t\tif false {"},
+	{"pre-push skips trunk worktree hint", "publish.go", "\t\tif pushingTrunk {\n\t\t\tif n := cleanableWorktrees(root, cfg); n > 0 {", "\t\tif false && pushingTrunk {\n\t\t\tif n := cleanableWorktrees(root, cfg); n > 0 {"},
+	{"gate logs never pruned", "gate.go", "\tif len(names) <= keep {\n\t\treturn", "\tif true || len(names) <= keep {\n\t\treturn"},
 }
 
 func main() {

@@ -203,6 +203,23 @@ func worktreeStatus(root string, cfg *Config, all bool, w io.Writer) {
 	}
 }
 
+// cleanableWorktrees counts secondary worktrees that are merged into trunk,
+// clean, and unlocked.
+func cleanableWorktrees(root string, cfg *Config) int {
+	wts := listWorktrees(root)
+	if len(wts) < 2 {
+		return 0
+	}
+	n := 0
+	for _, wt := range wts {
+		wt.inspect(root, cfg)
+		if wt.merged && !wt.locked && !wt.missing {
+			n++
+		}
+	}
+	return n
+}
+
 func keepReason(wt *worktree) string {
 	var reasons []string
 	if wt.locked {

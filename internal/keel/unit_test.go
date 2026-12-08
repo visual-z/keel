@@ -615,3 +615,27 @@ func TestATransferFailsWhenTheHostRefusesAnyRef(t *testing.T) {
 		t.Fatal("an unreachable remote must fail the transfer")
 	}
 }
+
+func TestPruneLogsKeepsNewestEntries(t *testing.T) {
+	dir := t.TempDir()
+	for i := 1; i <= 5; i++ {
+		name := fmt.Sprintf("2026010%d-000000-1-test.log", i)
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "keep.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pruneLogs(dir, 2)
+	for _, gone := range []string{"20260101-000000-1-test.log", "20260102-000000-1-test.log", "20260103-000000-1-test.log"} {
+		if exists(filepath.Join(dir, gone)) {
+			t.Fatalf("%s should have been pruned", gone)
+		}
+	}
+	for _, kept := range []string{"20260104-000000-1-test.log", "20260105-000000-1-test.log", "keep.txt"} {
+		if !exists(filepath.Join(dir, kept)) {
+			t.Fatalf("%s should have been kept", kept)
+		}
+	}
+}

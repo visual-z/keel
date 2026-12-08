@@ -354,8 +354,9 @@ func fetchEvidence(root string, cfg *Config, remote string) (string, bool) {
 }
 
 // pushEvidence pushes the given refs (in batches, to stay under argument
-// limits).
+// limits), skipping refs the remote already holds at the same object id.
 func pushEvidence(root, remote string, refs []string) (string, bool) {
+	refs = filterUnpushedRefs(root, remote, refs)
 	var notes []string
 	for len(refs) > 0 {
 		n := min(len(refs), 200)
@@ -373,6 +374,48 @@ func pushEvidence(root, remote string, refs []string) (string, bool) {
 		}
 	}
 	return strings.Join(notes, "; "), true
+}
+
+// filterUnpushedRefs drops refs that already exist on remote with the exact
+// same object id, so pre-push and sync do not re-send thousands of unchanged
+// refs in batches on every push. If ls-remote fails, every ref is kept so the
+// push itself reports the error.
+func filterUnpushedRefs(root, remote string, refs []string) []string {
+	if len(refs) == 0 {
+		return nil
+	}
+	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	out, _, ok := GitIn(root, "", env, "ls-remote", remote, "refs/keel/*")
+	if !ok {
+		return refs
+	}
+	remoteOID := map[string]string{}
+	for _, l := range lines(out) {
+		if f := strings.Fields(l); len(f) == 2 {
+			remoteOID[f[1]] = f[0]
+		}
+	}
+	if len(remoteOID) == 0 {
+		return refs
+	}
+	localOut, ok := Git(root, "for-each-ref", "--format=%(refname) %(objectname)", "refs/keel/")
+	if !ok {
+		return refs
+	}
+	localOID := map[string]string{}
+	for _, l := range lines(localOut) {
+		if f := strings.Fields(l); len(f) == 2 {
+			localOID[f[0]] = f[1]
+		}
+	}
+	var todo []string
+	for _, r := range refs {
+		if rOID, exists := remoteOID[r]; exists && localOID[r] != "" && rOID == localOID[r] {
+			continue
+		}
+		todo = append(todo, r)
+	}
+	return todo
 }
 
 // gitTransfer runs a fetch or push.
@@ -459,21 +502,34 @@ func Sync(root string, cfg *Config, o syncOpts, w io.Writer) error {
 	return nil
 }
 
-// PrePush is the pre-push hook: publish the closings being pushed and push
-// the evidence the pushed cards reference. It never blocks the push; at
-// worst it says, in one line, what CI will be missing.
+// PrePush is the pre-push hook: publish the closings being pushed, push
+// the evidence the pushed cards reference, and—when pushing trunk—remind
+// about merged, clean worktrees that can be reviewed for removal. It never
+// blocks the push.
 func PrePush(root string, cfg *Config, remote string, stdin io.Reader, w io.Writer) {
-	if cfg.Sync.Auto != nil && !*cfg.Sync.Auto || os.Getenv("KEEL_SYNC") == "0" {
-		return
-	}
 	b, _ := io.ReadAll(stdin)
 	var tips []string
+	pushingTrunk := false
+	baseRef := "refs/heads/" + cfg.Guard.Base
 	for _, l := range lines(string(b)) {
 		f := strings.Fields(l) // <local ref> <local sha> <remote ref> <remote sha>
 		if len(f) != 4 || strings.Trim(f[1], "0") == "" || !strings.HasPrefix(f[0], "refs/heads/") {
 			continue // a delete, or not a branch
 		}
+		if cfg.Guard.Base != "" && (f[0] == baseRef || f[2] == baseRef) {
+			pushingTrunk = true
+		}
 		tips = append(tips, f[1])
+	}
+	defer func() {
+		if pushingTrunk {
+			if n := cleanableWorktrees(root, cfg); n > 0 {
+				fmt.Fprintf(w, "keel: %d worktree(s) are merged into %s and clean; review with `keel worktree clean` (remove with `keel worktree clean --apply --delete-branch`)\n", n, cfg.Guard.Base)
+			}
+		}
+	}()
+	if cfg.Sync.Auto != nil && !*cfg.Sync.Auto || os.Getenv("KEEL_SYNC") == "0" {
+		return
 	}
 	if len(tips) == 0 {
 		return

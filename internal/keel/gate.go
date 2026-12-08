@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -138,6 +139,7 @@ func Gate(root string, cfg *Config, o gateOpts, w io.Writer) error {
 	if err := os.MkdirAll(logs, 0o755); err != nil {
 		return err
 	}
+	pruneLogs(logs, maxGateLogs)
 	// The pid keeps two gates started in the same second in one worktree
 	// (two sessions, or --staged beside a plain run) from sharing logs.
 	stamp := fmt.Sprintf("%s-%d", time.Now().Format("20060102-150405"), os.Getpid())
@@ -446,4 +448,30 @@ func recordReceipt(root, card, line string) error {
 		out = append(out, rest...)
 	}
 	return os.WriteFile(p, []byte(strings.Join(out, "\n")+"\n"), 0o644)
+}
+
+// maxGateLogs caps .keel/logs so long-lived repositories do not accumulate
+// hundreds of megabytes of old gate logs.
+const maxGateLogs = 100
+
+// pruneLogs keeps the newest `keep` .log files in dir (names start with
+// YYYYMMDD-HHMMSS, so lexical order is chronological).
+func pruneLogs(dir string, keep int) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	var names []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".log") {
+			names = append(names, e.Name())
+		}
+	}
+	if len(names) <= keep {
+		return
+	}
+	sort.Strings(names)
+	for _, name := range names[:len(names)-keep] {
+		_ = os.Remove(filepath.Join(dir, name))
+	}
 }

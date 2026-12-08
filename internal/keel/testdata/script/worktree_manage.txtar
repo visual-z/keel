@@ -77,3 +77,14 @@ stdout 'created       .home/wt-seeded'
 exists .home/wt-seeded/calc.txt
 [darwin] stdout 'seeded        build_cache \(copy-on-write\)'
 [darwin] exists .home/wt-seeded/build_cache/blob
+
+# Pushing trunk reminds about merged, clean worktrees without removing them;
+# pushing a non-trunk branch stays quiet.
+exec git init --bare -q .home/remote.git
+exec git remote add origin .home/remote.git
+exec sh -c 'KEEL_SYNC=0 git push -q origin feat-seeded'
+! stderr 'worktree\(s\) are merged into main'
+exec sh -c 'KEEL_SYNC=0 git push -q origin main'
+stderr 'keel: 2 worktree\(s\) are merged into main and clean; review with `keel worktree clean`'
+exists .home/wt-seeded/calc.txt
+exists .home/wt-noseed/calc.txt
