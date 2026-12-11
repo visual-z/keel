@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestCargoCountsOnlyTestsThatRanNeverIgnoredOrResultlessSubExecutors(t *testing.T) {
@@ -637,5 +638,158 @@ func TestPruneLogsKeepsNewestEntries(t *testing.T) {
 		if !exists(filepath.Join(dir, kept)) {
 			t.Fatalf("%s should have been kept", kept)
 		}
+	}
+}
+
+func TestRunIdleTimeoutKillsSilentStallsWhileActiveOutputContinues(t *testing.T) {
+	oldGrace := procKillGrace
+	procKillGrace = 50 * time.Millisecond
+	t.Cleanup(func() { procKillGrace = oldGrace })
+
+	// Emitting output every 60ms stays alive past a 220ms idle window.
+	active, err := RunWith(RunOpts{
+		Dir:         t.TempDir(),
+		Timeout:     5 * time.Second,
+		IdleTimeout: 220 * time.Millisecond,
+	}, "sh", "-c", "for n in 1 2 3 4 5; do echo tick$n; sleep 0.06; done")
+	if err != nil || active.TimedOut || active.Code != 0 || !strings.Contains(active.Out, "tick5") {
+		t.Fatalf("active stream must not idle-timeout: err=%v res=%+v", err, active)
+	}
+
+	// Emitting one line and going silent is terminated by IdleTimeout well before Timeout.
+	start := time.Now()
+	stalled, err := RunWith(RunOpts{
+		Dir:         t.TempDir(),
+		Timeout:     10 * time.Second,
+		IdleTimeout: 160 * time.Millisecond,
+	}, "sh", "-c", "echo booted; sleep 10")
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if !stalled.TimedOut || !stalled.IdleTimedOut || stalled.Code != -1 {
+		t.Fatalf("silent stall must hit idle timeout: %+v", stalled)
+	}
+	if !strings.Contains(stalled.Out, "booted") {
+		t.Fatalf("partial output before stall must be preserved: %q", stalled.Out)
+	}
+	if elapsed := time.Since(start); elapsed > 4*time.Second {
+		t.Fatalf("idle timeout took %v instead of firing before 10s wall timeout", elapsed)
+	}
+}
+
+func TestConfigTimeoutsApplySafeDefaultsAndRespectExplicitZero(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, configFile), []byte(`[keel]
+version = "1.5.0"
+
+[[gate.step]]
+name = "defaulted"
+cmd = ["true"]
+
+[[gate.step]]
+name = "unlimited"
+cmd = ["true"]
+timeout_s = 0
+idle_timeout_s = 0
+
+[red]
+runner = "cargo"
+command = ["cargo", "test", "{args}"]
+
+[red.profile.fast]
+timeout_s = 120
+idle_timeout_s = 30
+
+[red.profile.unbounded]
+timeout_s = 0
+idle_timeout_s = 0
+`), 0o644)
+	cfg, err := LoadConfig(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Gate.Step[0].TimeoutS != defaultTimeoutS || cfg.Gate.Step[0].IdleTimeoutS != defaultIdleTimeoutS {
+		t.Fatalf("omitted step timeouts must use defaults: %+v", cfg.Gate.Step[0])
+	}
+	if cfg.Gate.Step[1].TimeoutS != 0 || cfg.Gate.Step[1].IdleTimeoutS != 0 {
+		t.Fatalf("explicit zero step timeouts must stay 0 (unlimited): %+v", cfg.Gate.Step[1])
+	}
+	if cfg.Red.TimeoutS != defaultTimeoutS || cfg.Red.IdleTimeoutS != defaultIdleTimeoutS {
+		t.Fatalf("omitted red timeouts must use defaults: %+v", cfg.Red)
+	}
+	fast, _ := cfg.RedFor("fast")
+	if fast.TimeoutS != 120 || fast.IdleTimeoutS != 30 {
+		t.Fatalf("fast profile timeouts: %+v", fast)
+	}
+	unbounded, _ := cfg.RedFor("unbounded")
+	if unbounded.TimeoutS != 0 || unbounded.IdleTimeoutS != 0 {
+		t.Fatalf("explicit zero profile timeouts must stay 0: %+v", unbounded)
+	}
+}
+
+func TestCargoParserExtractsTargetFlagsAndRetryFilterScopesToExactTarget(t *testing.T) {
+	out := strings.Join([]string{
+		"     Running unittests src/lib.rs (target/debug/deps/app_gpui-111)",
+		"running 3 tests",
+		"test settings::tests::fast ... FAILED",
+		"test common::dup ... FAILED",
+		"test settings::tests::ok ... ok",
+		"test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out",
+		"error: test failed, to rerun pass `-p app-gpui --lib`",
+		"     Running tests/ssh_agent.rs (target/debug/deps/ssh_agent-222)",
+		"running 2 tests",
+		"test live_policy::works ... FAILED",
+		"test common::dup ... FAILED",
+		"test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out",
+		"error: test failed, to rerun pass `-p horizynd --test ssh_agent`",
+	}, "\n")
+	s := ParseCargo(out)
+	if s.Selected != 5 || s.Failed != 4 {
+		t.Fatalf("unexpected counts: %+v", s)
+	}
+	if s.RetryTargets["settings::tests::fast"] != "-p app-gpui --lib" {
+		t.Fatalf("expected app-gpui target, got %q", s.RetryTargets["settings::tests::fast"])
+	}
+	if s.RetryTargets["live_policy::works"] != "-p horizynd --test ssh_agent" {
+		t.Fatalf("expected horizynd target, got %q", s.RetryTargets["live_policy::works"])
+	}
+	if _, ambiguous := s.RetryTargets["common::dup"]; ambiguous {
+		t.Fatalf("duplicate failure name across two targets must not be narrowed to one: %+v", s.RetryTargets)
+	}
+
+	cargoRed := RedConfig{Runner: "cargo", Command: []string{"cargo", "test", "--locked", "--no-fail-fast", "{args}"}}
+	if got := retryFilter(cargoRed, "settings::tests::fast", s.RetryTargets["settings::tests::fast"]); got != "-p app-gpui --lib -- --exact settings::tests::fast" {
+		t.Fatalf("scoped retry filter = %q", got)
+	}
+	if got := retryFilter(cargoRed, "common::dup", s.RetryTargets["common::dup"]); got != "-- --exact common::dup" {
+		t.Fatalf("unscoped cargo retry filter = %q", got)
+	}
+	scriptRed := RedConfig{Runner: "cargo", Command: []string{"bash", "scripts/check.sh", "{args}"}}
+	if got := retryFilter(scriptRed, "Suite/testOne", ""); got != "Suite/testOne" {
+		t.Fatalf("custom wrapper script must keep raw name, got %q", got)
+	}
+}
+
+func TestGateStepStreamsLogLiveBeforeProcessExits(t *testing.T) {
+	dir := t.TempDir()
+	env := append(os.Environ(), "GIT_AUTHOR_NAME=fixture", "GIT_AUTHOR_EMAIL=f@example.invalid",
+		"GIT_COMMITTER_NAME=fixture", "GIT_COMMITTER_EMAIL=f@example.invalid", "GIT_CONFIG_NOSYSTEM=1")
+	if _, msg, ok := GitIn(dir, "", env, "init", "-q", "-b", "main"); !ok {
+		t.Fatalf("git init: %s", msg)
+	}
+	cfg := &Config{
+		Gate: GateSection{
+			Step: []GateStep{{
+				Name: "live",
+				// Succeeds only if LINE_ONE is already on disk in .keel/logs/*-live.log
+				// BEFORE this child process exits.
+				Cmd: []string{"sh", "-c", "echo LINE_ONE; for n in 1 2 3 4 5 6 7 8 9 10; do grep -q LINE_ONE .keel/logs/*-live.log 2>/dev/null && exit 0; sleep 0.03; done; exit 1"},
+			}},
+		},
+	}
+	cfg.applyDefaults()
+	var out bytes.Buffer
+	if err := Gate(dir, cfg, gateOpts{}, &out); err != nil {
+		t.Fatalf("gate step could not observe its own live log on disk while running: %v\n%s", err, out.String())
 	}
 }

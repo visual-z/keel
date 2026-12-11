@@ -5,12 +5,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -24,52 +26,112 @@ func failf(format string, a ...any) error { return &Fail{fmt.Sprintf(format, a..
 
 // Result of one child process.
 type Result struct {
-	Code     int  // exit code; -1 when killed by a signal or timed out
-	Signaled bool // killed by a signal (a crash is not a red)
-	TimedOut bool
-	Out      string // stdout + stderr
-	Stdout   string
+	Code         int  // exit code; -1 when killed by a signal or timed out
+	Signaled     bool // killed by a signal (a crash is not a red)
+	TimedOut     bool
+	IdleTimedOut bool   // true when TimedOut was triggered by output silence
+	Out          string // stdout + stderr
+	Stdout       string
 }
 
-// Run executes a command in its own process group, so a timeout kills the
-// whole tree (cargo spawns test binaries; killing only cargo leaves them).
+// RunOpts configures one child execution.
+type RunOpts struct {
+	Dir         string
+	Env         []string
+	Timeout     time.Duration // wall-clock timeout (0 = unlimited)
+	IdleTimeout time.Duration // silence timeout across stdout+stderr (0 = unlimited)
+	Input       string
+	Stream      io.Writer // optional live tee writer for combined stdout+stderr
+}
+
+// Run executes a command in an isolated session (detached from /dev/tty, with
+// its own process group) so interactive subshells never hang on terminal input
+// and a timeout or interrupt kills the whole descendant tree.
 func Run(dir string, env []string, timeout time.Duration, input string, name string, args ...string) (Result, error) {
+	return RunWith(RunOpts{Dir: dir, Env: env, Timeout: timeout, Input: input}, name, args...)
+}
+
+// RunWith executes a command with full timeout, idle-stall and live-stream options.
+func RunWith(opts RunOpts, name string, args ...string) (Result, error) {
+	installSignalCleanup()
 	ctx := context.Background()
 	var cancel context.CancelFunc
-	if timeout > 0 {
-		ctx, cancel = context.WithTimeout(ctx, timeout)
+	if opts.Timeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, opts.Timeout)
 		defer cancel()
 	}
 	cmd := exec.Command(name, args...)
-	cmd.Dir = dir
-	if env != nil {
-		cmd.Env = env
+	cmd.Dir = opts.Dir
+	if opts.Env != nil {
+		cmd.Env = opts.Env
 	}
-	if input != "" {
-		cmd.Stdin = strings.NewReader(input)
+	if opts.Input != "" {
+		cmd.Stdin = strings.NewReader(opts.Input)
 	}
 	// stdout and stderr are copied by two goroutines; the shared combined
-	// buffer must be locked, or interleaved writes are silently lost.
+	// buffer and optional live log stream must be locked, or interleaved
+	// writes are silently lost.
 	var stdout, combined bytes.Buffer
 	var mu sync.Mutex
-	cmd.Stdout = &lockedWriter{mu: &mu, bufs: []*bytes.Buffer{&stdout, &combined}}
-	cmd.Stderr = &lockedWriter{mu: &mu, bufs: []*bytes.Buffer{&combined}}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
+	cmd.Stdout = &lockedWriter{mu: &mu, bufs: []*bytes.Buffer{&stdout, &combined}, stream: opts.Stream, activity: &lastActivity}
+	cmd.Stderr = &lockedWriter{mu: &mu, bufs: []*bytes.Buffer{&combined}, stream: opts.Stream, activity: &lastActivity}
+	configureChildProc(cmd)
+	cmd.WaitDelay = procWaitDelay
 	if err := cmd.Start(); err != nil {
 		return Result{}, err
 	}
+	pid := cmd.Process.Pid
+	registerChild(pid)
+	defer unregisterChild(pid)
+
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
+
+	var idleCh chan struct{}
+	stopIdle := make(chan struct{})
+	if opts.IdleTimeout > 0 {
+		idleCh = make(chan struct{})
+		go func() {
+			for {
+				elapsed := time.Duration(time.Now().UnixNano() - lastActivity.Load())
+				rem := opts.IdleTimeout - elapsed
+				if rem <= 0 {
+					close(idleCh)
+					return
+				}
+				timer := time.NewTimer(rem)
+				select {
+				case <-stopIdle:
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+			}
+		}()
+	}
+
 	var waitErr error
-	timedOut := false
+	timedOut, idleTimedOut := false, false
 	select {
 	case waitErr = <-done:
+		close(stopIdle)
 	case <-ctx.Done():
+		close(stopIdle)
 		timedOut = true
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		terminateChildGroup(pid, procKillGrace)
+		forceKillChildGroup(pid)
+		waitErr = <-done
+	case <-idleCh:
+		close(stopIdle)
+		timedOut = true
+		idleTimedOut = true
+		terminateChildGroup(pid, procKillGrace)
+		forceKillChildGroup(pid)
 		waitErr = <-done
 	}
-	res := Result{Out: combined.String(), Stdout: stdout.String(), TimedOut: timedOut}
+	res := Result{Out: combined.String(), Stdout: stdout.String(), TimedOut: timedOut, IdleTimedOut: idleTimedOut}
 	if timedOut {
 		res.Code = -1
 		return res, nil
@@ -83,22 +145,30 @@ func Run(dir string, env []string, timeout time.Duration, input string, name str
 		res.Code = cmd.ProcessState.ExitCode()
 	}
 	var exitErr *exec.ExitError
-	if waitErr != nil && !errors.As(waitErr, &exitErr) {
+	if waitErr != nil && !errors.As(waitErr, &exitErr) && !errors.Is(waitErr, exec.ErrWaitDelay) {
 		return res, waitErr
 	}
 	return res, nil
 }
 
 type lockedWriter struct {
-	mu   *sync.Mutex
-	bufs []*bytes.Buffer
+	mu       *sync.Mutex
+	bufs     []*bytes.Buffer
+	stream   io.Writer
+	activity *atomic.Int64
 }
 
 func (w *lockedWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if len(p) > 0 && w.activity != nil {
+		w.activity.Store(time.Now().UnixNano())
+	}
 	for _, b := range w.bufs {
 		b.Write(p)
+	}
+	if w.stream != nil {
+		_, _ = w.stream.Write(p)
 	}
 	return len(p), nil
 }

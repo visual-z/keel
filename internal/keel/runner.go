@@ -23,6 +23,10 @@ type Summary struct {
 	// names them (bun, cargo, go-json, junit); gate prints them and retries
 	// them one by one.
 	FailedNames []string
+	// RetryTargets maps a failed test name to unambiguous target selection
+	// flags (e.g. `-p app-gpui --lib` from cargo's `to rerun pass` line) so
+	// retries run only the failing target binary instead of the whole workspace.
+	RetryTargets map[string]string
 }
 
 // Runners are output formats, not tools. Structured formats (go test -json,
@@ -59,7 +63,9 @@ func sum(xs []int) int {
 var (
 	cargoInvalid = regexp.MustCompile(`(?m)^error\[E\d+\]:|^error: could not compile|^error: linking with`)
 	cargoResult  = regexp.MustCompile(`(?m)^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored`)
-	cargoFailed  = regexp.MustCompile(`(?m)^test (\S+) \.\.\. FAILED\s*$`)
+	cargoFailed  = regexp.MustCompile(`^test (\S+) \.\.\. FAILED\s*$`)
+	cargoRunning = regexp.MustCompile(`^\s*Running \S+`)
+	cargoRerun   = regexp.MustCompile("^error: test failed, to rerun pass `([^`]+)`\\s*$")
 )
 
 // ParseCargo counts from `test result:` lines, never `running N`: N includes
@@ -79,8 +85,33 @@ func ParseCargo(out string) Summary {
 		s.Failed += f
 		s.Skipped += i
 	}
-	for _, m := range cargoFailed.FindAllStringSubmatch(out, -1) {
-		s.FailedNames = append(s.FailedNames, m[1])
+	var pending []string
+	seenTarget := map[string]string{}
+	for _, line := range lines(out) {
+		switch {
+		case cargoRunning.MatchString(line):
+			pending = nil
+		case cargoFailed.MatchString(line):
+			name := cargoFailed.FindStringSubmatch(line)[1]
+			s.FailedNames = append(s.FailedNames, name)
+			pending = append(pending, name)
+		case cargoRerun.MatchString(line):
+			target := strings.TrimSpace(cargoRerun.FindStringSubmatch(line)[1])
+			if target != "" && len(pending) > 0 {
+				if s.RetryTargets == nil {
+					s.RetryTargets = map[string]string{}
+				}
+				for _, name := range pending {
+					if prev, exists := seenTarget[name]; !exists {
+						seenTarget[name] = target
+						s.RetryTargets[name] = target
+					} else if prev != target {
+						delete(s.RetryTargets, name)
+					}
+				}
+			}
+			pending = nil
+		}
 	}
 	return s
 }
@@ -391,6 +422,11 @@ type RunOutcome struct {
 
 // RunFilter runs one selection of tests in tree (the root or a worktree).
 func RunFilter(root string, red RedConfig, tree, filter string) (RunOutcome, error) {
+	return RunFilterStream(root, red, tree, filter, nil)
+}
+
+// RunFilterStream runs one selection of tests and optionally tees output live.
+func RunFilterStream(root string, red RedConfig, tree, filter string, stream io.Writer) (RunOutcome, error) {
 	cwd := filepath.Join(tree, red.Cwd)
 	junitDir, err := os.MkdirTemp("", "keel-junit-")
 	if err != nil {
@@ -403,7 +439,13 @@ func RunFilter(root string, red RedConfig, tree, filter string) (RunOutcome, err
 		return RunOutcome{}, err
 	}
 	isolated := filepath.Clean(tree) != filepath.Clean(root)
-	res, err := Run(cwd, TestEnv(root, red, isolated, junit), time.Duration(red.TimeoutS)*time.Second, "", cmd[0], cmd[1:]...)
+	res, err := RunWith(RunOpts{
+		Dir:         cwd,
+		Env:         TestEnv(root, red, isolated, junit),
+		Timeout:     time.Duration(red.TimeoutS) * time.Second,
+		IdleTimeout: time.Duration(red.IdleTimeoutS) * time.Second,
+		Stream:      stream,
+	}, cmd[0], cmd[1:]...)
 	if err != nil {
 		return RunOutcome{}, failf("cannot run `%s` in %s: %v", cmd[0], cwd, err)
 	}
@@ -438,13 +480,20 @@ func redExitOK(red RedConfig, code int) bool {
 	return false
 }
 
+func idleNote(r Result) string {
+	if r.IdleTimedOut {
+		return " (no output)"
+	}
+	return ""
+}
+
 // RequireRed: the run must be a normal test run in which a selected test
 // failed, and the exit code must say so too.
 func RequireRed(red RedConfig, o RunOutcome, where string) error {
 	r, s := o.Res, o.Sum
 	switch {
 	case r.TimedOut:
-		return failf("%s: the test run timed out; a timeout is not a red", where)
+		return failf("%s: the test run timed out; a timeout is not a red%s", where, idleNote(r))
 	case r.Signaled:
 		return failf("%s: the runner was killed by a signal; a crash is not a red", where)
 	case s.Invalid != "":

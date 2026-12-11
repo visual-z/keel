@@ -45,6 +45,11 @@ type PathsSection struct {
 
 type GateSection struct {
 	Step []GateStep `toml:"step"`
+	// TimeoutS is the default wall-clock limit per step (default 1800s; 0 = unlimited).
+	TimeoutS int `toml:"timeout_s"`
+	// IdleTimeoutS is the default silence limit per step: a step that emits no
+	// stdout or stderr for this long is killed as deadlocked (default 600s; 0 = unlimited).
+	IdleTimeoutS int `toml:"idle_timeout_s"`
 	// Unbound are paths a receipt is not bound to: editing them after the
 	// gate (closing notes, the card itself) does not make the receipt stale.
 	// Default: markdown outside the test paths; the hook still checks it.
@@ -58,11 +63,12 @@ type GateSection struct {
 }
 
 type GateStep struct {
-	Name     string   `toml:"name"`
-	Cmd      []string `toml:"cmd"`
-	Runner   string   `toml:"runner"`
-	Cwd      string   `toml:"cwd"`
-	TimeoutS int      `toml:"timeout_s"`
+	Name         string   `toml:"name"`
+	Cmd          []string `toml:"cmd"`
+	Runner       string   `toml:"runner"`
+	Cwd          string   `toml:"cwd"`
+	TimeoutS     int      `toml:"timeout_s"`
+	IdleTimeoutS int      `toml:"idle_timeout_s"`
 	// Tier: a step with a tier runs only in `gate --tier <tier>` (slow suites,
 	// release builds). A card asks for it with `gate: <tier>` in front matter.
 	Tier string `toml:"tier"`
@@ -84,14 +90,15 @@ type GateStep struct {
 // RedConfig says how to run one selection of tests. [red] is the default
 // runner; [red.profile.<name>] declares more for polyglot repositories.
 type RedConfig struct {
-	Runner    string            `toml:"runner"`
-	Command   []string          `toml:"command"`
-	Cwd       string            `toml:"cwd"`
-	Link      []string          `toml:"link"`
-	Env       map[string]string `toml:"env"`
-	TimeoutS  int               `toml:"timeout_s"`
-	Repeat    int               `toml:"repeat"`
-	RefPrefix string            `toml:"ref_prefix"`
+	Runner       string            `toml:"runner"`
+	Command      []string          `toml:"command"`
+	Cwd          string            `toml:"cwd"`
+	Link         []string          `toml:"link"`
+	Env          map[string]string `toml:"env"`
+	TimeoutS     int               `toml:"timeout_s"`
+	IdleTimeoutS int               `toml:"idle_timeout_s"`
+	Repeat       int               `toml:"repeat"`
+	RefPrefix    string            `toml:"ref_prefix"`
 	// Lockfiles: when a snapshot's copy differs from the working tree's, the
 	// linked dependencies were installed for other code. With Prepare, the
 	// worktree installs its own instead of linking; without, keel warns.
@@ -200,6 +207,9 @@ func LoadConfig(root string) (*Config, error) {
 		sort.Strings(keys)
 		return nil, fmt.Errorf("%s: unknown key(s) %s; a misspelt key is a check that never runs", configFile, strings.Join(keys, ", "))
 	}
+	// Resolve timeouts before profile inheritance so omitted fields get safe
+	// defaults while an explicit `= 0` in keel.toml disables that timeout.
+	cfg.resolveTimeouts(string(data))
 	// A profile inherits every field it does not set. IsDefined tells "set to
 	// empty" apart from "not set", so a profile can clear an inherited list.
 	for name, p := range cfg.Red.Profile {
@@ -231,6 +241,9 @@ func mergeProfile(base, p RedConfig, set func(string) bool) RedConfig {
 	}
 	if set("timeout_s") {
 		out.TimeoutS = p.TimeoutS
+	}
+	if set("idle_timeout_s") {
+		out.IdleTimeoutS = p.IdleTimeoutS
 	}
 	if set("repeat") {
 		out.Repeat = p.Repeat
@@ -266,6 +279,60 @@ func orStr(v, def string) string {
 	return v
 }
 
+const (
+	defaultTimeoutS     = 1800
+	defaultIdleTimeoutS = 600
+)
+
+func (c *Config) resolveTimeouts(text string) {
+	var raw struct {
+		Gate struct {
+			TimeoutS     *int `toml:"timeout_s"`
+			IdleTimeoutS *int `toml:"idle_timeout_s"`
+			Step         []struct {
+				TimeoutS     *int `toml:"timeout_s"`
+				IdleTimeoutS *int `toml:"idle_timeout_s"`
+			} `toml:"step"`
+		} `toml:"gate"`
+		Red struct {
+			TimeoutS     *int `toml:"timeout_s"`
+			IdleTimeoutS *int `toml:"idle_timeout_s"`
+		} `toml:"red"`
+	}
+	_, _ = toml.Decode(text, &raw)
+
+	if raw.Red.TimeoutS == nil {
+		c.Red.TimeoutS = defaultTimeoutS
+	}
+	if raw.Red.IdleTimeoutS == nil {
+		c.Red.IdleTimeoutS = defaultIdleTimeoutS
+	}
+
+	gateTimeout := defaultTimeoutS
+	if raw.Gate.TimeoutS != nil {
+		gateTimeout = *raw.Gate.TimeoutS
+	}
+	gateIdle := defaultIdleTimeoutS
+	if raw.Gate.IdleTimeoutS != nil {
+		gateIdle = *raw.Gate.IdleTimeoutS
+	}
+	c.Gate.TimeoutS = gateTimeout
+	c.Gate.IdleTimeoutS = gateIdle
+
+	for i := range c.Gate.Step {
+		if i < len(raw.Gate.Step) && raw.Gate.Step[i].TimeoutS != nil {
+			c.Gate.Step[i].TimeoutS = *raw.Gate.Step[i].TimeoutS
+		} else {
+			c.Gate.Step[i].TimeoutS = gateTimeout
+		}
+		if i < len(raw.Gate.Step) && raw.Gate.Step[i].IdleTimeoutS != nil {
+			c.Gate.Step[i].IdleTimeoutS = *raw.Gate.Step[i].IdleTimeoutS
+		} else {
+			c.Gate.Step[i].IdleTimeoutS = gateIdle
+		}
+	}
+}
+
 func (c *Config) applyDefaults() {
 	c.Paths.Tasks = orStr(c.Paths.Tasks, "docs/tasks")
 	c.Paths.LegacyManifest = orStr(c.Paths.LegacyManifest, "docs/tasks/legacy.txt")
@@ -294,9 +361,6 @@ func (c *Config) applyDefaults() {
 	fill := func(r *RedConfig) {
 		r.Cwd = orStr(r.Cwd, ".")
 		r.RefPrefix = orStr(r.RefPrefix, "refs/keel/red/")
-		if r.TimeoutS == 0 {
-			r.TimeoutS = 1800
-		}
 		if r.Repeat == 0 {
 			r.Repeat = 1
 		}

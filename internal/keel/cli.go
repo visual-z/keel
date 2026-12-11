@@ -428,13 +428,25 @@ func dispatch(root, cmd string, args []string, stdout, stderr io.Writer) error {
 	return usagef("unknown command; run `keel help`")
 }
 
-// RunStreaming runs a long command with live output (mutation tools).
+// RunStreaming runs a long command with live output (mutation tools) in an
+// isolated session supervised by keel's signal handler.
 func RunStreaming(root string, cmd []string, w io.Writer) (int, error) {
+	installSignalCleanup()
 	c := exec.Command(cmd[0], cmd[1:]...)
 	c.Dir, c.Stdout, c.Stderr = root, w, w
-	err := c.Run()
+	configureChildProc(c)
+	c.WaitDelay = procWaitDelay
+	if err := c.Start(); err != nil {
+		return -1, err
+	}
+	registerChild(c.Process.Pid)
+	defer unregisterChild(c.Process.Pid)
+	err := c.Wait()
 	if c.ProcessState != nil {
 		return c.ProcessState.ExitCode(), nil
+	}
+	if errors.Is(err, exec.ErrWaitDelay) {
+		return 0, nil
 	}
 	return -1, err
 }

@@ -10,7 +10,7 @@
 
 ```toml
 [keel]
-version = "1.4.1"
+version = "1.5.0"
 ```
 
 - `KEEL_TOOLCHAIN=local`：只用本机已安装的版本，不下载；版本不符时直接拒绝运行。
@@ -20,7 +20,7 @@ version = "1.4.1"
 
 ```bash
 mise install                                             # 推荐：mise.toml 里已写好 "github:visual-z/keel"
-go install github.com/visual-z/keel/cmd/keel@v1.4.1      # 有 Go 工具链时
+go install github.com/visual-z/keel/cmd/keel@v1.5.0      # 有 Go 工具链时
 # 或从 GitHub Release 下载对应平台的二进制，核对 checksums.txt
 ```
 
@@ -142,9 +142,11 @@ JUnit 报告里的 `<error>`（setup、collection 出错）、重复的 testcase
 
 ```toml
 [keel]
-version = "1.4.1"             # 必填：钉住的 keel 版本
+version = "1.5.0"             # 必填：钉住的 keel 版本
 
 [gate]
+timeout_s = 1800              # 单步总时长上限（默认 1800 秒；显式写 0 = 不限）
+idle_timeout_s = 600          # 单步无输出静默上限：死锁无输出满此秒数即终止（默认 600 秒；显式写 0 = 不限）
 unbound = ["**/*.md"]         # 回执不绑定的路径（默认：测试路径以外的 markdown）
 exact_tree = false            # true：分支 rebase 后也要求收尾的树恰好是 gate 测过的树（见「团队与多 worktree」）
 
@@ -152,12 +154,13 @@ exact_tree = false            # true：分支 rebase 后也要求收尾的树恰
 remote = "origin"             # sync、ci 与 pre-push 交换证据的远端
 auto = true                   # false：pre-push 不推证据，只用 keel sync
 
-[[gate.step]]                 # 按顺序执行；第一条失败即停
+[[gate.step]]                 # 按顺序执行；第一条失败即停。每个子进程都在独立会话（脱离 /dev/tty）中运行，日志实时流式写入 .keel/logs/
 name = "test"
 cmd = ["cargo", "test", "--locked"]
 runner = "cargo"              # 可选：解析计数；选中 0 个测试就判失败
 cwd = "."                     # 可选：相对仓库根的运行目录
-timeout_s = 0                 # 可选：0 = 不限
+timeout_s = 1800              # 可选：覆盖 [gate] timeout_s；显式写 0 = 不限
+idle_timeout_s = 600          # 可选：覆盖 [gate] idle_timeout_s；显式写 0 = 不限
 retries = 0                   # 可选：全量里失败的测试单独重跑几次；每次都过才算偶发（见下）
 max_flaky = 3                 # 可选：失败多于这个数就不重跑，直接判失败
 profile = ""                  # 可选：单独重跑用哪个 [red.profile]
@@ -178,6 +181,7 @@ command = ["cargo", "test", "--locked", "{args}"]
 link = []                     # 链进临时 worktree 的依赖目录，例如 ["node_modules"]
 env = { CARGO_TARGET_DIR = "{cache}/cargo-target" }   # 只给临时 worktree；{cache} 指 .keel/cache
 timeout_s = 3600
+idle_timeout_s = 600          # 无输出静默上限（默认 600 秒；显式写 0 = 不限）
 repeat = 1                    # 每个声明跑几次，必须全部一致
 ref_prefix = "refs/keel/red/" # 保留 ref 的前缀（已有项目可沿用自己的）
 lockfiles = ["Cargo.lock"]    # 快照与工作树的这些文件不一致时提示依赖漂移
@@ -274,7 +278,7 @@ keel adopt --stack cargo     # 没有 keel.toml 时从预设生成；已有就�
 
 ## 回执与日志
 
-- `gate` 的完整输出写到 `.keel/logs/`（已被 gitignore，原始日志不入库），卡里只记一行 `GATE:` 回执。
+- `gate` 的完整输出**实时流式**写到 `.keel/logs/`（已被 gitignore，原始日志不入库；运行中即可 `tail -f` 查看进度，超时或被中断也会保留卡住前的最后输出），卡里只记一行 `GATE:` 回执。子进程统一在独立会话（`setsid`，脱离控制终端 `/dev/tty`）中运行，并在 `keel` 收到中断/终止信号时级联清理整个子进程组。
 - 回执里的 `+dirty` 表示跑的时候有未提交改动。这是常态：回执通常和实现在同一次提交里写进卡。
 - **记录。** `gate --record` 只在 gate 通过时写入。它把被测的树提交到 `refs/keel/gate/<sha>`，提交信息就是回执；回执里的 `tree:<hash>` 指向这棵树。做法同 git-test 按树记录结果。手写的回执没有记录，lint 不认。
 - **什么改动会让回执过期。** 回执绑定的是被测的树，但不包括 `[gate] unbound` 里的路径；默认不包括测试路径以外的 markdown。所以跑完 gate 再写证据、写收尾说明、改卡片，都不必重跑。改了代码或测试，回执就过期，lint 会列出改了哪些文件。在 pre-commit hook 里判定的是要提交的 index，不是工作树：没暂存的改动不影响这次提交。

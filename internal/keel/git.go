@@ -2,21 +2,17 @@ package keel
 
 import (
 	"os"
-	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
 // Live throwaway worktrees. An interrupt must not leave them registered in
-// `git worktree list`, so a signal handler removes them before exiting.
+// `git worktree list`, so proc.go removes them before exiting.
 var (
-	liveMu    sync.Mutex
-	live      = map[string]*Worktree{}
-	sigOnce   sync.Once
-	sigExitFn = os.Exit
+	liveMu sync.Mutex
+	live   = map[string]*Worktree{}
 )
 
 type Worktree struct {
@@ -28,22 +24,6 @@ type Worktree struct {
 	Drift []string
 	// Prepared: the worktree installed its own dependencies (red.prepare).
 	Prepared bool
-}
-
-func installSignalCleanup() {
-	sigOnce.Do(func() {
-		ch := make(chan os.Signal, 1)
-		signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
-		go func() {
-			<-ch
-			liveMu.Lock()
-			for _, w := range live {
-				w.remove()
-			}
-			liveMu.Unlock()
-			sigExitFn(130)
-		}()
-	})
 }
 
 // NewWorktree checks rev out into a temporary directory and gives it
@@ -71,7 +51,12 @@ func NewWorktree(root, rev string, red RedConfig) (*Worktree, error) {
 		}
 	}
 	if len(w.Drift) > 0 && len(red.Prepare) > 0 {
-		res, err := Run(filepath.Join(dir, red.Cwd), TestEnv(root, red, true, ""), time.Duration(red.TimeoutS)*time.Second, "", red.Prepare[0], red.Prepare[1:]...)
+		res, err := RunWith(RunOpts{
+			Dir:         filepath.Join(dir, red.Cwd),
+			Env:         TestEnv(root, red, true, ""),
+			Timeout:     time.Duration(red.TimeoutS) * time.Second,
+			IdleTimeout: time.Duration(red.IdleTimeoutS) * time.Second,
+		}, red.Prepare[0], red.Prepare[1:]...)
 		if err != nil || res.Code != 0 {
 			w.Close()
 			return nil, failf("red.prepare failed in the worktree at %s (exit %d): a worktree without its dependencies cannot certify a red\n%s", rev[:12], res.Code, tail(res.Out, 12))

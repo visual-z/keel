@@ -1,0 +1,57 @@
+# A silent stall in a gate step or a verify-red run is terminated at
+# idle_timeout_s with its last lines preserved in .keel/logs, and cargo retries
+# pass target flags (`-p crate --lib -- --exact name`) when cargo printed them.
+repo
+
+# 1. A gate step that prints progress and then deadlocks hits idle_timeout_s
+# well before timeout_s, exits 124, prints the last lines before the stall,
+# and records the timeout reason in .keel/logs.
+cp stall.sh tests/stall.sh
+cp keel-idle.toml keel.toml
+! exec keel gate
+stdout 'stall=124\[timed out: no output for 1s\]'
+stdout 'stuck_on_bridge_wake_loop'
+exec sh -c 'grep -q "stuck_on_bridge_wake_loop" .keel/logs/*-stall.log && grep -q "keel: timed out: no output for 1s" .keel/logs/*-stall.log'
+
+# 2. A verify-red run that stalls silently is refused as a timeout, never red.
+commit 'idle setup' IDLEBASE
+expand card-idle.tmpl docs/tasks/fix-idle.md
+! exec keel verify-red docs/tasks/fix-idle.md
+stderr 'timed out; a timeout is not a red \(no output\)'
+
+-- stall.sh --
+#!/bin/sh
+echo "running 2 tests"
+echo "test fast_one ... ok"
+echo "test stuck_on_bridge_wake_loop ..."
+sleep 20
+-- keel-idle.toml --
+[keel]
+version = "0.0.0-dev"
+
+[[gate.step]]
+name = "stall"
+cmd = ["sh", "tests/stall.sh"]
+runner = "cargo"
+timeout_s = 30
+idle_timeout_s = 1
+
+[red]
+runner = "cargo"
+command = ["sh", "tests/stall.sh", "{filter}"]
+timeout_s = 30
+idle_timeout_s = 1
+
+[tests]
+paths = ["tests/**"]
+assert_patterns = ['\bcheck\b']
+skip_patterns = ['\bskip\b']
+suspicious_patterns = ['\bexit 0\b']
+-- card-idle.tmpl --
+---
+type: fix
+status: doing
+weight: light
+created: 2026-01-01
+---
+RED: $IDLEBASE stuck_on_bridge_wake_loop

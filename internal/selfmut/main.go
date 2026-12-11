@@ -181,6 +181,14 @@ var mutants = []mutant{
 	{"worktree add allows escaping seed", "worktrees.go", "\t\t\tif clean == \".\" || filepath.IsAbs(clean) || strings.HasPrefix(clean, \"..\") {", "\t\t\tif false {"},
 	{"pre-push skips trunk worktree hint", "publish.go", "\t\tif pushingTrunk {\n\t\t\tif n := cleanableWorktrees(root, cfg); n > 0 {", "\t\tif false && pushingTrunk {\n\t\t\tif n := cleanableWorktrees(root, cfg); n > 0 {"},
 	{"gate logs never pruned", "gate.go", "\tif len(names) <= keep {\n\t\treturn", "\tif true || len(names) <= keep {\n\t\treturn"},
+	// process session isolation, pipe leaks, idle timeouts, live logs, scoped cargo retries
+	{"controlling terminal kept", "proc_unix.go", "Setsid: true", "Setpgid: true"},
+	{"pipe leak blocks wait", "util.go", "\tcmd.WaitDelay = procWaitDelay\n", "\t_ = procWaitDelay\n"},
+	{"signal leaves child group alive", "proc.go", "\t\t\tterminateChildGroup(p, procKillGrace)", "\t\t\t_ = p"},
+	{"idle timeout ignored", "util.go", "\tif opts.IdleTimeout > 0 {", "\tif false && opts.IdleTimeout > 0 {"},
+	{"explicit zero timeout overwritten", "config.go", "\t\tif i < len(raw.Gate.Step) && raw.Gate.Step[i].TimeoutS != nil {\n\t\t\tc.Gate.Step[i].TimeoutS = *raw.Gate.Step[i].TimeoutS\n\t\t} else {", "\t\tif i < len(raw.Gate.Step) && raw.Gate.Step[i].TimeoutS != nil && *raw.Gate.Step[i].TimeoutS > 0 {\n\t\t\tc.Gate.Step[i].TimeoutS = *raw.Gate.Step[i].TimeoutS\n\t\t} else {"},
+	{"step log buffered until exit", "gate.go", "\tlogFile, _ := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)\n\tvar stream io.Writer\n\tif logFile != nil {\n\t\tstream = logFile\n\t}", "\tlogFile, _ := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)\n\tvar stream io.Writer"},
+	{"cargo retry loses target", "gate.go", "\t\t\tif target != \"\" {\n\t\t\t\treturn target + \" -- --exact \" + q\n\t\t\t}", "\t\t\tif false && target != \"\" {\n\t\t\t\treturn target + \" -- --exact \" + q\n\t\t\t}"},
 }
 
 func main() {

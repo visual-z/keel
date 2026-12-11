@@ -160,15 +160,19 @@ func Gate(root string, cfg *Config, o gateOpts, w io.Writer) error {
 		fmt.Fprintf(w, "gate  %-12s %s\n", step.Name, strings.Join(step.Cmd, " "))
 		start := time.Now()
 		logPath := filepath.Join(logs, stamp+"-"+step.Name+".log")
-		code, extra, failed, err := runStep(root, cfg, tree, step, logPath, recording)
+		sr, err := runStep(root, cfg, tree, step, logPath, recording)
 		if err != nil {
 			return err
+		}
+		code, extra, failed := sr.code, sr.extra, sr.failed
+		if sr.timeoutTail != "" {
+			fmt.Fprintln(w, sr.timeoutTail)
 		}
 		if code != 0 && len(failed) > 0 {
 			fmt.Fprintf(w, "      failed: %s\n", strings.Join(failed, "; "))
 		}
 		if code != 0 && step.Retries > 0 && len(failed) > 0 && len(failed) <= step.MaxFlaky {
-			flaky, err := retryFailed(root, cfg, tree, step, failed, w)
+			flaky, err := retryFailed(root, cfg, tree, step, failed, sr.retryTargets, logPath, w)
 			if err != nil {
 				return err
 			}
@@ -187,11 +191,12 @@ func Gate(root string, cfg *Config, o gateOpts, w io.Writer) error {
 			if err != nil {
 				return err
 			}
-			base, _, _, err := runStep(root, cfg, wt.Path, step, logPath+".base", recording)
+			baseRun, err := runStep(root, cfg, wt.Path, step, logPath+".base", recording)
 			wt.Close()
 			if err != nil {
 				return err
 			}
+			base := baseRun.code
 			if base != 0 {
 				fmt.Fprintf(w, "      the card's anchor %s fails this step too (exit %d): not caused by this card\n", anchor[:12], base)
 				result += "(base)"
@@ -286,12 +291,21 @@ func cardTiers(card *Card) []string {
 	return out
 }
 
-// runStep runs one gate step in tree and returns its effective exit code,
-// the count annotation and the failed test names.
+type stepOutcome struct {
+	code         int
+	extra        string
+	failed       []string
+	retryTargets map[string]string
+	timeoutTail  string
+}
+
+// runStep runs one gate step in tree, streams output live to logPath so an
+// observer or a killed run still has every line up to the stall, and returns
+// its effective exit code, count annotation and failed test names.
 //
 // keel itself, run as a step, learns from the environment that it is inside
 // a gate over tree, and which card is being recorded (see envGate).
-func runStep(root string, cfg *Config, tree string, step GateStep, logPath, recording string) (int, string, []string, error) {
+func runStep(root string, cfg *Config, tree string, step GateStep, logPath, recording string) (stepOutcome, error) {
 	junitDir, _ := os.MkdirTemp("", "keel-junit-")
 	defer os.RemoveAll(junitDir)
 	junit := filepath.Join(junitDir, "report.xml")
@@ -299,25 +313,49 @@ func runStep(root string, cfg *Config, tree string, step GateStep, logPath, reco
 	for i, a := range step.Cmd {
 		cmd[i] = strings.ReplaceAll(a, "{junit}", junit)
 	}
+	logFile, _ := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	var stream io.Writer
+	if logFile != nil {
+		stream = logFile
+	}
 	isolated := filepath.Clean(tree) != filepath.Clean(root)
 	env := append(TestEnv(root, cfg.Red, isolated, junit), envGate+"="+tree, envRecording+"="+recording)
-	res, err := Run(filepath.Join(tree, orStr(step.Cwd, ".")), env,
-		time.Duration(step.TimeoutS)*time.Second, "", cmd[0], cmd[1:]...)
+	res, err := RunWith(RunOpts{
+		Dir:         filepath.Join(tree, orStr(step.Cwd, ".")),
+		Env:         env,
+		Timeout:     time.Duration(step.TimeoutS) * time.Second,
+		IdleTimeout: time.Duration(step.IdleTimeoutS) * time.Second,
+		Stream:      stream,
+	}, cmd[0], cmd[1:]...)
 	code := res.Code
 	switch {
 	case err != nil:
 		code = 127
 		res.Out = err.Error()
+		if logFile != nil {
+			_, _ = logFile.WriteString(res.Out + "\n")
+		}
 	case res.TimedOut:
 		code = 124
+		reason := fmt.Sprintf("timed out after %ds", step.TimeoutS)
+		if res.IdleTimedOut {
+			reason = fmt.Sprintf("timed out: no output for %ds", step.IdleTimeoutS)
+		}
+		if logFile != nil {
+			_, _ = logFile.WriteString("\nkeel: " + reason + "\n")
+			_ = logFile.Close()
+		}
+		return stepOutcome{code: code, extra: "[" + reason + "]", timeoutTail: tail(res.Out, 8)}, nil
 	}
-	_ = os.WriteFile(logPath, []byte(res.Out), 0o644)
+	if logFile != nil {
+		_ = logFile.Close()
+	}
 	if step.Runner == "" || err != nil {
-		return code, "", nil, nil
+		return stepOutcome{code: code}, nil
 	}
 	s, serr := summarize(cfg.Red, step.Runner, res.Out, junit)
 	if serr != nil {
-		return 0, "", nil, serr
+		return stepOutcome{}, serr
 	}
 	skip := ""
 	if s.Skipped > 0 {
@@ -329,35 +367,46 @@ func runStep(root string, cfg *Config, tree string, step GateStep, logPath, reco
 		if code == 0 {
 			code = 1
 		}
-		return code, "[" + s.Invalid + "]", nil, nil
+		return stepOutcome{code: code, extra: "[" + s.Invalid + "]"}, nil
 	case s.Selected == 0:
 		if code == 0 {
 			code = 1
 		}
-		return code, "[0 tests: a test step that runs nothing is not green]", nil, nil
+		return stepOutcome{code: code, extra: "[0 tests: a test step that runs nothing is not green]"}, nil
 	}
 	// Names are only trusted when they account for every failure: a failure
 	// keel cannot name is not one it may retry away.
 	if len(s.FailedNames) != s.Failed || !redExitOK(RedConfig{Runner: step.Runner}, code) {
-		return code, extra, nil, nil
+		return stepOutcome{code: code, extra: extra}, nil
 	}
-	return code, extra, s.FailedNames, nil
+	return stepOutcome{code: code, extra: extra, failed: s.FailedNames, retryTargets: s.RetryTargets}, nil
 }
 
 // retryFailed re-runs each failed test alone, step.Retries times, with the
 // step's [red] profile. A test is a flake only if every lone run passes; one
 // that fails alone too is a real failure. Returns the flakes.
-func retryFailed(root string, cfg *Config, tree string, step GateStep, names []string, w io.Writer) ([]string, error) {
+func retryFailed(root string, cfg *Config, tree string, step GateStep, names []string, targets map[string]string, logPath string, w io.Writer) ([]string, error) {
 	red, err := cfg.RedFor(step.Profile)
 	if err != nil {
 		return nil, err
 	}
+	logFile, _ := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if logFile != nil {
+		defer logFile.Close()
+	}
+	var stream io.Writer
+	if logFile != nil {
+		stream = logFile
+	}
 	var flaky []string
 	for _, name := range names {
-		filter := retryFilter(red, name)
+		filter := retryFilter(red, name, targets[name])
 		green := 0
 		for n := 0; n < step.Retries; n++ {
-			out, err := RunFilter(root, red, tree, filter)
+			if logFile != nil {
+				_, _ = fmt.Fprintf(logFile, "\n--- keel retry %s (%d/%d): %s ---\n", name, n+1, step.Retries, filter)
+			}
+			out, err := RunFilterStream(root, red, tree, filter, stream)
 			if err != nil {
 				return nil, err
 			}
@@ -376,9 +425,19 @@ func retryFailed(root string, cfg *Config, tree string, step GateStep, names []s
 	return flaky, nil
 }
 
+var safeShellWord = regexp.MustCompile(`^[A-Za-z0-9_.:/-]+$`)
+
+func shellQuote(s string) string {
+	if safeShellWord.MatchString(s) {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
+}
+
 // retryFilter turns a failed test's name into a filter that selects it in
-// the [red] command: bun's -t and go's -run are regular expressions.
-func retryFilter(red RedConfig, name string) string {
+// the [red] command: bun's -t and go's -run are regular expressions; cargo's
+// `to rerun pass` target narrows workspace runs to the failing binary with --exact.
+func retryFilter(red RedConfig, name, target string) string {
 	args := false
 	for _, a := range red.Command {
 		if a == "{args}" {
@@ -386,6 +445,14 @@ func retryFilter(red RedConfig, name string) string {
 		}
 	}
 	switch red.Runner {
+	case "cargo":
+		if args && !contains(red.Command, "--") && len(red.Command) > 0 && filepath.Base(red.Command[0]) == "cargo" {
+			q := shellQuote(name)
+			if target != "" {
+				return target + " -- --exact " + q
+			}
+			return "-- --exact " + q
+		}
 	case "bun":
 		parts := strings.Split(name, " > ")
 		return regexp.QuoteMeta(parts[len(parts)-1])
