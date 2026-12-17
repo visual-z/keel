@@ -47,24 +47,44 @@ keel new feat skeleton
 
 For an existing project, run `keel adopt --stack <preset>`. It adds only the missing pieces (`keel.toml`, the card templates, the manual `docs/KEEL.md` and the hooks) and freezes the cards that predate keel into a legacy list. That list may only shrink, and every new card must comply.
 
+### Typical card workflow
+
+```bash
+keel new fix parser-crash                 # 1. open a card (frozen on its opening commit)
+keel snapshot tests/parser_test.go        # 2. capture a failing test as a retained RED commit
+# ... implement the fix ...
+keel verify-red docs/tasks/fix-parser-crash.md   # 3. prove red-before, green-after (or fault patch)
+keel gate --record docs/tasks/fix-parser-crash.md # 4. run every gate step + assert-guard, bind receipt to tree
+git commit                                # 5. pre-commit hook verifies lint, freeze, docs, boundaries, guard
+git push                                  # 6. pre-push syncs referenced evidence refs; CI checks via `keel ci`
+```
+
 ## What keel checks
 
-| Command | The claim it verifies |
+| Command | What it verifies or manages |
 |---|---|
-| `verify-red <card>` | *"This test was red before the fix."* keel re-runs the test in a throwaway worktree at the RED commit, where it must fail, and then in the working tree, where it must pass. With `repeat = N` every run must agree. Compile errors, load errors, skipped or zero selected tests, timeouts, crashes, and exit codes that disagree with the report do not count as red. Only a card that verifies in full leaves a record under `refs/keel/verified/`, and a card cannot reach awaiting-author or done while any of its claims lacks one. |
-| `verify-red` (fault patch) | *"The tests really catch this bug."* keel applies the card's `keel-inject` patch to HEAD and requires the tests to go red. The patch may touch product code only, never tests. A patch that no longer applies is committed where it does and carried to HEAD by a three-way merge, so moves and shifted context are followed; a fault whose code was rewritten is reported, not guessed at. |
-| `freeze-check` | *"The definition of done was not relaxed."* keel compares the card with the commit that opened it. Criteria may only be added; changing one needs an author-confirmed revision. |
-| `assert-guard` | *"No test was weakened."* keel scans the diff for removed assertions, new skip/only markers, early exits and `__eq__` overrides in tests, and deleted test files. A moved test is compared with its old content, so a layout change is clean; moving a test out of the test paths counts as deleting it. `--card` compares from where the card opened, which also works on trunk, where the merge base is HEAD itself. |
-| `gate --record <card>` | *"Every check passed."* keel reads each step's exit code directly and counts the tests that actually ran (zero ran means failure). It names the tests that failed. A step may re-run those alone (`retries`): a test that passes every time alone is a flake, named in the receipt, while one that fails alone is a real failure. `--record` also guards the card from where it opened. Only a passing gate is recorded, as a commit of the tested tree under `refs/keel/gate/`, and the receipt names that tree. A card can only be closed with a receipt whose tree is the tree being closed, so a hand-written or stale receipt does not count. Notes written after the gate do not make it stale. A card is judged once, on the commit where it finishes (awaiting-author or done), so merging a branch does not re-judge the cards it closed. In a worktree shared with other sessions, `--staged` tests exactly what is staged, in a throwaway worktree. |
-| `replay [--since REV]` | *"The tests still catch every fault they once caught."* keel re-applies every card's fault to HEAD and requires red. A fault the tests no longer catch fails. |
-| `audit-red` | Every claim, in legacy cards too, names a commit that is retained under `refs/keel/red/`. |
-| `ci [--base REV]` | *"What reached the branch was proved, whoever pushed it."* Hooks don't run on a hosting-site merge, a squash, a rebase or `--no-verify`, so CI judges every card that finishes in REV..HEAD on its own commit, with the hook's rules, from the evidence `keel sync` shared. A branch rebased onto a newer trunk keeps its receipts when its own diff is identical to the tested one apart from line positions (the idea behind `git cherry`, but whitespace counts); a conflict resolution or any edit needs a new gate, and a card closed directly on trunk still needs exactly the tested tree. Tests are not re-run. |
-| `sync` | Evidence is git refs, which git does not push or fetch by default. `sync` (and the pre-push hook, which never blocks a push) exchanges the shareable ones: verification records, retained RED commits, fault origins, and one closing record per closed card. A push sends only what the pushed cards reference. A closing record holds the tested tree without the files that were only lying around untracked during the gate, so nothing that isn't already project history leaves the machine. Shared refs are named by content, so teammates never need to merge them. |
-| `status [--worktrees]` | Each active card's handoff notes, which live in the card instead of a log every branch appends to. Also the files another worktree changes too, and with `--worktrees` every worktree, with merged, clean ones marked. Nothing is ever removed. |
-| `worktree add\|clean` | `add <path> [rev] [-b B] [--seed p1,p2 \| --no-seed]` creates a worktree and optionally copy-on-write clones configured `[worktree] seed` paths (never falling back to a full copy). `clean [--apply] [--delete-branch]` suggests merged, clean, unlocked worktrees to remove (dry run by default); `--apply` removes them safely without `--force`. |
-| `lint`, `check-docs`, `check-boundaries` | Card structure and evidence; doc budgets, links, stale map paths, unique decision ids, registries, glossary; regex architecture boundaries. |
+| `verify-red <card>` | *"This test was red before the fix."* Re-runs each `RED:` claim in a throwaway worktree at the RED commit (must fail) and in the working tree (must pass); with `repeat = N` every run must agree. Compile/load errors, skipped or zero selected tests, timeouts, crashes, and exit codes disagreeing with the report never count as red. A passing card leaves a record under `refs/keel/verified/`, required before `awaiting-author` or `done`. |
+| `verify-red` (fault patch) | *"The tests really catch this bug."* Applies the card's `keel-inject` patch (product code only, never tests) to HEAD and requires red. If context has shifted, keel commits the fault where it applies and three-way merges it to HEAD; rewritten code is reported rather than guessed at. |
+| `snapshot <path…>` | Commits `HEAD` plus the given paths as a retained RED snapshot under `refs/keel/red/` without disturbing the current branch. |
+| `audit-red` | Every `RED:` claim (legacy cards included) names a commit retained under `refs/keel/red/`. |
+| `freeze-check` | *"The definition of done was not relaxed."* Compares the card with its opening commit; criteria may only be added unless an author-confirmed revision is recorded. |
+| `assert-guard` | *"No test was weakened."* Scans the diff for removed assertions, new skip/only markers, early exits, `__eq__` overrides in tests, and deleted test files. Moved tests are diffed against their old content; moving a test out of `tests.paths` counts as deleting it. `--card` compares from where the card opened (works on trunk too). |
+| `gate --record <card>` | *"Every check passed."* Reads each step's exit code directly, requires executed tests > 0, and names failed tests. Configured `retries` re-run only failed tests (scoped by target for cargo): passing every retry alone marks a flake in the receipt; failing alone is a real failure. `--record` also runs `assert-guard --card` and commits the tested tree under `refs/keel/gate/`; closing requires a receipt matching the closing tree (notes/docs in `unbound` do not stale it). Cards are judged once on their closing commit, so merges do not re-judge closed cards. `--staged` tests exactly the index in a throwaway worktree. |
+| `replay [--since REV]` | *"The tests still catch every fault they once caught."* Re-applies every card's `keel-inject` fault to HEAD and requires red. |
+| `mutate [--base B]` | Runs the configured diff-scoped mutation tool against changed code only. |
+| `ci [--base REV]` | *"What reached the branch was proved, whoever pushed it."* Judges every card finishing in `REV..HEAD` on its own commit using hook rules and `keel sync` evidence—no tests re-run. Rebased branches keep receipts if their diff matches apart from line positions (whitespace counts); conflict edits need a new gate, and trunk closings still require the exact tested tree. |
+| `sync` | Exchanges shareable `refs/keel/*` evidence (verifications, retained REDs, fault origins, closing records stripped of untracked files) with a remote. Pushes only refs referenced by pushed cards, skips refs the remote already has, and names refs by content so teammates never merge them. |
+| `status [--worktrees]` | Shows active cards' handoff notes (stored in each card, not a shared log) and files also modified in other worktrees; `--worktrees` lists every worktree with merged/clean ones marked. |
+| `worktree add\|clean` | `add <path> [rev] [-b B] [--seed p1,p2 \| --no-seed]` creates a worktree and optionally CoW-clones configured `[worktree] seed` paths (never falling back to a full copy). `clean [--apply] [--delete-branch]` dry-runs merged, clean, unlocked worktrees by default; `--apply` removes them safely without `--force`. |
+| `lint`, `check-docs`, `check-boundaries` | Card structure and closing evidence; doc budgets, links, stale map paths, unique decision IDs, registries, glossary; regex architecture boundaries. |
 
 keel reads test results from **output formats, not tools**. It prefers structured output (`go test -json`, JUnit XML) and parses text only where no stable structured format exists (cargo, bun). Full manual: [template/docs/KEEL.md](template/docs/KEEL.md) (in Chinese, like the rest of the process docs).
+
+## Hooks and execution safety
+
+- **Git hooks (`keel hook`)**: `pre-commit` runs fast checks (`lint`, `freeze-check`, `check-docs`, `check-boundaries`, `assert-guard`) against the staged index; `pre-push` pushes referenced evidence refs (never blocking the push) and reminds you when merged, clean worktrees can be cleaned on trunk pushes; `commit-msg` checks Conventional Commits.
+- **Process isolation & timeouts**: Every `gate` and `verify-red` child runs in its own session (detached from `/dev/tty`), and interrupting `keel` cascades cleanup to the whole process group. Steps enforce both a wall-clock limit (`timeout_s`, default 1800s) and an idle-stall limit (`idle_timeout_s`, default 600s) to kill deadlocked runs; set either to `0` to disable.
+- **Live streaming logs**: `gate` streams each step's output live to `.keel/logs/` (so you can `tail -f` while running and inspect output before a stall or abort) and prunes old logs automatically.
 
 ## Prior art and what was taken from it
 

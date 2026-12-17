@@ -48,24 +48,44 @@ keel new feat skeleton
 
 已有项目用 `keel adopt --stack <预设>`。它只补上缺的东西（`keel.toml`、卡模板、手册 `docs/KEEL.md`、hooks），并把采用 keel 之前的卡冻结进存量清单。这个清单只能缩短，新卡必须合规。
 
+### 典型任务卡工作流
+
+```bash
+keel new fix parser-crash                          # 1. 开卡（开卡提交即完成定义的冻结点）
+keel snapshot tests/parser_test.go                 # 2. 把失败测试保存为保留的 RED 快照
+# ……实现修复……
+keel verify-red docs/tasks/fix-parser-crash.md     # 3. 复验「先红后绿」（或故障补丁）
+keel gate --record docs/tasks/fix-parser-crash.md  # 4. 跑全量 gate + 防弱化检查，回执绑定到被测树
+git commit                                         # 5. pre-commit 校验 lint、冻结、文档、边界与 guard
+git push                                           # 6. pre-push 同步关联证据 ref；远端 CI 跑 `keel ci`
+```
+
 ## keel 检查什么
 
-| 命令 | 检查的声明 |
+| 命令 | 检查的声明或管理的对象 |
 |---|---|
-| `verify-red <卡>` | 「这个测试修复前是红的」：在 RED commit 的临时 worktree 里重跑，必须红；在当前工作树里，必须绿。设了 `repeat = N` 时，每一次都必须一致。编译错误、加载错误、跳过或选中 0 个测试、超时、崩溃、退出码和报告对不上，都不算红。只有整张卡全部验证通过，才会在 `refs/keel/verified/` 下留一条记录；卡上还有声明没有记录时，它进不了 awaiting-author 或 done。 |
-| `verify-red`（故障补丁） | 「测试真能抓住这个 bug」：把卡里的 `keel-inject` 补丁打到 HEAD 上，测试必须变红。补丁只能改产品代码，不能改测试。补丁打不上时，就在它能打上的那个提交上提交故障，再用三方合并带到 HEAD，文件移动、上下文挪位都能跟过去；故障所在的代码已经被重写时，如实报告，不去猜。 |
-| `freeze-check` | 「完成定义没有放宽」：和开卡那次提交对比，判据只能增加；要修改，必须由作者确认。 |
-| `assert-guard` | 「没有弱化测试」：在 diff 里查删掉的断言、新增的 skip/only、测试里的早退出和 `__eq__` 覆盖，以及被删的测试文件。移动过的测试与它原来的内容比较，所以单纯调整目录不会报错；把测试移出测试路径，等同于删除。`--card` 从开卡提交比起；在主干上合并基点就是 HEAD 本身，这时也照样有效。 |
-| `gate --record <卡>` | 「全部检查通过」：直接读每一步的退出码，只统计真正执行了的测试（执行 0 个就算失败），并列出失败的测试名。步骤可以单独重跑失败的测试（`retries`）：单独跑每次都通过的算偶发，名字写进回执；单独跑也失败的是真失败。`--record` 还会从开卡提交起检查有没有弱化测试，并且只记录通过的 gate：被测的树提交到 `refs/keel/gate/` 下，回执里写明这棵树。卡只能用「树就是当前要关闭的树」的回执来关闭，所以手写的回执、过期的回执都不算；gate 之后才写的收尾说明不会让回执过期。卡只在收尾的那次提交（进入 awaiting-author 或 done）上判定一次，所以合并分支不会重判分支上已经关闭的卡。和别的会话共用工作树时，`--staged` 在临时 worktree 里测恰好是已暂存的那棵树。 |
-| `replay [--since REV]` | 「测试仍然抓得住曾经抓住的每个故障」：把每张卡的故障补丁重新打到 HEAD 上，必须红；抓不住的就失败。 |
-| `audit-red` | 每条声明（存量卡里的也算）指向的 commit 都还在，并且已钉在 `refs/keel/red/` 下。 |
-| `ci [--base REV]` | 「进了分支的东西都被证明过，无论是谁推的」：托管平台上的合并、squash、rebase 和 `--no-verify` 都不跑 hook，所以 CI 把 REV..HEAD 里每张收尾的卡，用和 hook 相同的规则，在它收尾的提交上判定一次，依据是 `keel sync` 共享出来的证据。分支 rebase 到更新的主干后，只要它自己的 diff 除了行号以外与测过的完全相同（思路同 `git cherry`，但空白照算），回执仍然成立；解决过冲突或改过任何代码就要重跑 gate；直接在主干上收尾的卡仍要求恰好是测过的树。不重跑测试。 |
-| `sync` | 证据是 git ref，git 默认不推也不拉。`sync`（以及从不阻止推送的 pre-push hook）交换可以公开的几类：验证记录、保留的 RED commit、故障来源，以及每张收尾的卡一条收尾记录；push 只推被推送的卡引用到的那些。收尾记录是被测的树去掉 gate 运行时恰好未被跟踪的文件，所以项目历史以外的内容不会离开本机。共享的 ref 按内容命名，队友之间不需要合并。 |
-| `status [--worktrees]` | 进行中的卡各自的交接（写在卡里，而不是所有分支都在追加的日志里）；别的 worktree 也在改的文件；`--worktrees` 列出每个 worktree，并标出已合并且干净的。从不删除任何东西。 |
-| `worktree add\|clean` | `add <路径> [rev] [-b 分支] [--seed p1,p2 \| --no-seed]` 新建 worktree，并按需以写时复制（CoW）克隆 `[worktree] seed` 配置的路径（不支持 CoW 时跳过，绝不退化为全量拷贝）。`clean [--apply] [--delete-branch]` 默认仅干跑列出已合并且干净、未加锁的 worktree 供审阅；加 `--apply` 才安全移除（不用 `--force`）。 |
-| `lint`、`check-docs`、`check-boundaries` | 卡的结构与证据；文档预算、链接、地图里的过期路径、决策编号唯一、注册表、词表；正则级的架构边界。 |
+| `verify-red <卡>` | 「这个测试修复前是红的」：在 RED commit 的临时 worktree 里重跑（必须红），再在当前工作树里跑（必须绿）；设了 `repeat = N` 时每次都必须一致。编译/加载错误、跳过或选中 0 个测试、超时、崩溃、退出码和报告对不上，都不算红。整张卡通过后在 `refs/keel/verified/` 留记录，卡未全部验证前不能进入 `awaiting-author` 或 `done`。 |
+| `verify-red`（故障补丁） | 「测试真能抓住这个 bug」：把卡里的 `keel-inject` 补丁（只能改产品代码，不能改测试）打到 HEAD 上，测试必须变红。上下文挪位或文件移动时，会在补丁能打上的提交上提交故障再三方合并到 HEAD；代码已被重写时如实报告，不去猜。 |
+| `snapshot <路径…>` | 在不打扰当前分支的情况下，把 `HEAD` 加上指定路径提交成一条保留在 `refs/keel/red/` 下的 RED 快照。 |
+| `audit-red` | 每条 `RED:` 声明（存量卡也算）指向的 commit 都仍在且已钉在 `refs/keel/red/` 下。 |
+| `freeze-check` | 「完成定义没有放宽」：与开卡提交对比，判据只能增加；要修改必须记录并经作者确认。 |
+| `assert-guard` | 「没有弱化测试」：在 diff 里查删掉的断言、新增的 skip/only、测试里的早退出、`__eq__` 覆盖及被删测试文件。移动过的测试与原内容比较，调整目录不误报；移出 `tests.paths` 等同于删除。`--card` 从开卡提交比起，在主干上同样有效。 |
+| `gate --record <卡>` | 「全部检查通过」：直接读每步退出码，要求真正执行的测试数 > 0，并列出失败测试名。配置了 `retries` 时只单独重跑失败测试（cargo 按具体 target 限定作用域）：每次重跑都通过的记为偶发并写入回执，仍失败的是真失败。`--record` 还会执行 `assert-guard --card`，并将被测树提交到 `refs/keel/gate/`；收尾时回执的树必须匹配当前要关闭的树（`unbound` 中的收尾说明/文档不会让回执过期）。卡只在收尾提交判定一次，合并分支不会重判已关闭的卡。`--staged` 在临时 worktree 里只测已暂存的 index。 |
+| `replay [--since REV]` | 「测试仍然抓得住曾经抓住的每个故障」：把每张卡的 `keel-inject` 故障补丁重新打到 HEAD 上，必须红。 |
+| `mutate [--base B]` | 只针对本次 diff 改动过的代码运行已配置的变异测试工具。 |
+| `ci [--base REV]` | 「进了分支的东西都被证明过，无论是谁推的」：不重跑测试，直接依据 `keel sync` 共享的证据，用与 hook 相同的规则在每张收尾卡各自的提交上判定 `REV..HEAD`。分支 rebase 后只要 diff 除行号外完全一致（空白照算），回执仍有效；解决过冲突或改过代码须重跑 gate；直接在主干收尾仍要求恰好是测过的树。 |
+| `sync` | 与远端交换可共享的 `refs/keel/*` 证据（验证记录、保留 RED、故障来源，以及剥离了未跟踪文件的收尾记录）。只推送被推送的卡所引用的 ref，自动跳过远端已有的 ref，且按内容命名，队友间无需合并。 |
+| `status [--worktrees]` | 列出进行中卡片各自的交接说明（写在卡里，而非所有分支争抢的共享日志）以及其他 worktree 也在改的文件；`--worktrees` 列出所有 worktree 并标出已合并且干净的。 |
+| `worktree add\|clean` | `add <路径> [rev] [-b 分支] [--seed p1,p2 \| --no-seed]` 新建 worktree，并按需以写时复制（CoW）克隆 `[worktree] seed` 配置的路径（不支持时跳过，绝不退化为全量拷贝）。`clean [--apply] [--delete-branch]` 默认干跑列出已合并、干净、未加锁的 worktree；加 `--apply` 安全移除（不用 `--force`）。 |
+| `lint`、`check-docs`、`check-boundaries` | 卡的结构与收尾证据；文档预算、链接、地图过期路径、决策编号唯一、注册表、词表；正则级架构边界。 |
 
 keel 认的是**测试的输出格式，而不是具体工具**：能用结构化输出（`go test -json`、JUnit XML）就不解析文本，只有在没有稳定结构化格式的地方（cargo、bun）才解析文本。完整手册见 [template/docs/KEEL.md](template/docs/KEEL.md)。
+
+## Git Hooks 与执行保障
+
+- **Git Hooks（`keel hook`）**：`pre-commit` 针对已暂存的 index 运行快速检查（`lint`、`freeze-check`、`check-docs`、`check-boundaries`、`assert-guard`）；`pre-push` 自动同步关联证据 ref（从不阻断推送），并在推送主干时提醒清理已合并且干净的 worktree；`commit-msg` 检查 Conventional Commits。
+- **进程隔离与双重超时**：`gate` 和 `verify-red` 的每个子进程都在独立会话中运行（脱离 `/dev/tty`），中断 `keel` 时级联清理整个子进程组。每个步骤同时受总时长上限（`timeout_s`，默认 1800 秒）与无输出静默上限（`idle_timeout_s`，默认 600 秒）保护，死锁或卡死时自动终止；任一项显式设为 `0` 即不限。
+- **实时流式日志**：`gate` 输出实时流式写入 `.keel/logs/`（运行中可 `tail -f` 查看进度，超时或中断也会保留卡住前的最后输出），并自动清理旧日志。
 
 ## 参照了哪些项目，各借鉴了什么
 
@@ -73,11 +93,11 @@ keel 认的是**测试的输出格式，而不是具体工具**：能用结构�
 |---|---|
 | [lefthook](https://github.com/evilmartians/lefthook)、[prek](https://github.com/j178/prek) | 跨语言的开发工具做成一个不依赖运行时的静态二进制。prek 正是为了摆脱 pre-commit 的 Python 依赖而重写的，和 keel 放弃 Python 是同一个理由。 |
 | [mise](https://mise.jdx.dev/dev-tools/backends/github.html) / [aqua](https://aquaproj.github.io/docs/) | 每个仓库钉住工具版本，从 GitHub Release 安装；产物命名为 `<名>_<版本>_<os>_<arch>.tar.gz`。 |
+| [git-test](https://github.com/mhagger/git-test) | 测试结果按被测的树而不是按 commit 记录，并存放在仓库里。 |
 | [git-appraise](https://github.com/google/git-appraise)、[beads](https://github.com/steveyegge/beads) | 存在 git ref 里的数据用显式命令交换，不改远端的默认 refspec。 |
 | `git cherry` / `git patch-id` | rebase 过的改动按去掉行号的 diff 认，而不是按提交或树（keel 另外把 patch-id 忽略的空白也算进去）。 |
 | [towncrier](https://github.com/twisted/towncrier)、GitLab 的 [changelog 方案](https://about.gitlab.com/blog/solving-gitlabs-changelog-conflict-crisis/) | 所有分支都在追加的文件几乎每次合并都冲突：每个改动有自己的位置（keel 里就是卡）。 |
 | [log4brains](https://github.com/thomvaill/log4brains)、[MADR#28](https://github.com/adr/madr/issues/28) | 递增的决策编号会在分支之间撞号；编号用 slug，只检查唯一。 |
-| [git-test](https://github.com/mhagger/git-test) | 测试结果按被测的树而不是按 commit 记录，并存放在仓库里。 |
 | [Go toolchains](https://go.dev/doc/toolchain)、bazelisk | PATH 上的二进制运行仓库钉住的版本，必要时下载并校验。 |
 | Gradle test-retry、Playwright | 只重跑失败的测试；重试通过了，第一次的失败也要记下来；大量失败时不重试。 |
 | [regression-witness](https://github.com/qjf1597300-cloud/regression-witness) | 用 JUnit XML 而不是文本来判定修复前后的结果；退出码必须和报告一致；多次运行必须一致；缺失、跳过、执行出错的测试都不算证据。 |
