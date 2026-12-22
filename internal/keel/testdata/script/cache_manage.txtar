@@ -1,0 +1,45 @@
+# keel cache status and cache clean manage .keel/cache safely: dry-run by
+# default, respecting [cache] keep and budgets, while {cache} / KEEL_CACHE
+# let non-Cargo profiles store caches outside CARGO_TARGET_DIR.
+repo
+
+mkdir .keel/cache/bin
+mkdir .keel/cache/ios-dd
+mkdir .keel/cache/old-target
+cp big.txt .keel/cache/bin/tool
+cp big.txt .keel/cache/ios-dd/data
+cp big.txt .keel/cache/old-target/data
+# Make old-target stale (30 days old).
+exec touch -t 202601010000 .keel/cache/old-target/data
+exec touch -t 202601010000 .keel/cache/old-target
+exec touch -t 202601010000 .keel/cache/bin/tool
+exec touch -t 202601010000 .keel/cache/bin
+
+exec sh -c 'printf "\n[cache]\nmax_age_days = 14\nmax_size_mb = 100\nkeep = [\"bin\"]\n" >> keel.toml'
+
+exec keel cache status
+stdout 'cache: 3 entry\(ies\)'
+stdout 'bin.*\[keep\]'
+stdout 'old-target'
+
+# Dry run reports what would be removed without deleting anything.
+exec keel cache clean
+stdout 'would remove  old-target'
+stdout 'keep          bin'
+stdout 'dry run'
+exists .keel/cache/old-target/data
+
+# --apply removes only stale non-kept entries.
+exec keel cache clean --apply
+stdout 'removed       old-target'
+! exists .keel/cache/old-target
+exists .keel/cache/bin/tool
+exists .keel/cache/ios-dd/data
+
+# --all --apply removes everything including kept entries.
+exec keel cache clean --all --apply
+! exists .keel/cache/bin
+! exists .keel/cache/ios-dd
+
+-- big.txt --
+cached payload bytes

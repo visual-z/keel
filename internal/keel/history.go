@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,6 +43,7 @@ func catFileFor(root string) *catFile {
 	c := &catFile{}
 	cmd := exec.Command("git", "cat-file", "--batch")
 	cmd.Dir = root
+	configureChildProc(cmd)
 	in, err1 := cmd.StdinPipe()
 	out, err2 := cmd.StdoutPipe()
 	if err1 != nil || err2 != nil || cmd.Start() != nil {
@@ -162,4 +165,138 @@ func (fp *freezePoints) FirstCommitted(rel string) (sha, text string, ok bool, e
 		return "", "", false, nil
 	}
 	return frozenText(fp.root, sha, rel)
+}
+
+// ---- commits: one cat-file --batch-check process per bulk operation
+
+// commitResolver resolves many abbreviated commit ids with one scoped
+// `git cat-file --batch-check` process instead of spawning `git rev-parse`
+// per claim. Always Close() when done so no child outlives the operation.
+type commitResolver struct {
+	root  string
+	cmd   *exec.Cmd
+	in    io.WriteCloser
+	out   *bufio.Reader
+	bad   bool
+	cache map[string]string // rev -> full sha, or "" when missing
+}
+
+func newCommitResolver(root string) *commitResolver {
+	r := &commitResolver{root: root, cache: map[string]string{}}
+	cmd := exec.Command("git", "cat-file", "--batch-check=%(objectname) %(objecttype)")
+	cmd.Dir = root
+	configureChildProc(cmd)
+	in, err1 := cmd.StdinPipe()
+	out, err2 := cmd.StdoutPipe()
+	if err1 != nil || err2 != nil || cmd.Start() != nil {
+		r.bad = true
+		return r
+	}
+	r.cmd, r.in, r.out = cmd, in, bufio.NewReader(out)
+	return r
+}
+
+func (r *commitResolver) Close() {
+	if r.in != nil {
+		_ = r.in.Close()
+		r.in = nil
+	}
+	if r.cmd != nil {
+		_ = r.cmd.Wait()
+		r.cmd = nil
+	}
+}
+
+func (r *commitResolver) Resolve(rev string) (string, bool) {
+	if rev == "HEAD" {
+		return ResolveCommit(r.root, rev)
+	}
+	if !hexRev.MatchString(rev) {
+		return "", false
+	}
+	if sha, seen := r.cache[rev]; seen {
+		return sha, sha != ""
+	}
+	if !r.bad {
+		if _, err := fmt.Fprintf(r.in, "%s^{commit}\n", rev); err == nil {
+			if line, err := r.out.ReadString('\n'); err == nil {
+				f := strings.Fields(line)
+				if len(f) == 2 && f[1] == "commit" && fullSHA.MatchString(f[0]) {
+					r.cache[rev] = f[0]
+					return f[0], true
+				}
+				r.cache[rev] = ""
+				return "", false
+			}
+		}
+		r.bad = true
+	}
+	sha, ok := ResolveCommit(r.root, rev)
+	if ok {
+		r.cache[rev] = sha
+	} else {
+		r.cache[rev] = ""
+	}
+	return sha, ok
+}
+
+// ---- refs: one for-each-ref scan per bulk retention audit
+
+type refEntry struct {
+	symref string
+	oid    string
+}
+
+// refSnapshot answers RefStateOf for hundreds or thousands of retained commits
+// with a single `git for-each-ref` call. Because `for-each-ref` omits dangling
+// symbolic refs, any ref absent from its output is checked for a loose ref
+// file (in the `files` ref backend) before falling back to RefStateOf.
+type refSnapshot struct {
+	root        string
+	prefix      string
+	entries     map[string]refEntry
+	commonDir   string
+	filesFormat bool
+}
+
+func newRefSnapshot(root, prefix string) *refSnapshot {
+	rs := &refSnapshot{root: root, prefix: prefix, entries: map[string]refEntry{}}
+	if out, ok := Git(root, "for-each-ref", "--format=%(refname)%00%(symref)%00%(objectname)", prefix); ok {
+		for _, l := range lines(out) {
+			if l == "" {
+				continue
+			}
+			parts := strings.Split(l, "\x00")
+			if len(parts) == 3 {
+				rs.entries[parts[0]] = refEntry{symref: parts[1], oid: parts[2]}
+			}
+		}
+	}
+	if dir, ok := Git(root, "rev-parse", "--git-common-dir"); ok && dir != "" {
+		if !filepath.IsAbs(dir) {
+			dir = filepath.Join(root, dir)
+		}
+		rs.commonDir = dir
+	}
+	if fmtOut, ok := Git(root, "rev-parse", "--show-ref-format"); !ok || fmtOut == "files" {
+		// Older git versions without --show-ref-format only supported `files`.
+		rs.filesFormat = true
+	}
+	return rs
+}
+
+func (rs *refSnapshot) StateOf(sha string) RefState {
+	ref := rs.prefix + sha
+	if e, ok := rs.entries[ref]; ok {
+		if e.symref != "" || e.oid != sha {
+			return RefConflict
+		}
+		return RefRetained
+	}
+	if rs.filesFormat && rs.commonDir != "" {
+		if _, err := os.Lstat(filepath.Join(rs.commonDir, filepath.FromSlash(ref))); os.IsNotExist(err) {
+			return RefMissing
+		}
+	}
+	return RefStateOf(rs.root, rs.prefix, sha)
 }

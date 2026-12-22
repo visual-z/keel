@@ -36,6 +36,8 @@ func terminateChildGroup(pid int, _ time.Duration) {
 	forceKillChildGroup(pid)
 }
 
+func terminateTaggedProcs(_ string, _ time.Duration) {}
+
 func signalExitCode(_ os.Signal) int {
 	return 130
 }

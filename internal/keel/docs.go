@@ -19,11 +19,13 @@ var (
 	ruleRe     = regexp.MustCompile(`(?m)^- \*\*`)
 	// A decision is a table row whose first cell is its id: a number (the
 	// old scheme, kept for decisions already made) or a short slug.
-	decisionRe = regexp.MustCompile(`(?m)^\|\s*(\d+|[a-z][a-z0-9]*(?:-[a-z0-9]+)*)\s*\|`)
-	tableSep   = regexp.MustCompile(`^\|[\s:|-]+\|$`)
-	invID      = regexp.MustCompile(`^INV-\d+$`)
-	fileExt    = regexp.MustCompile(`\.\w+$`)
-	goPattern  = regexp.MustCompile(`/\.\.\.$`)
+	decisionRe      = regexp.MustCompile(`(?m)^\|\s*(\d+|[a-z][a-z0-9]*(?:-[a-z0-9]+)*)\s*\|`)
+	tableSep        = regexp.MustCompile(`^\|[\s:|-]+\|$`)
+	invID           = regexp.MustCompile(`^INV-\d+$`)
+	fileExt         = regexp.MustCompile(`\.\w+$`)
+	goPattern       = regexp.MustCompile(`/\.\.\.$`)
+	mdHeadingRe     = regexp.MustCompile(`^(#{1,6}) (.*)$`)
+	mdHeadingPrefix = regexp.MustCompile(`^(#{1,6}) `)
 )
 
 // mapPathExists: a map names a path, optionally followed by a symbol
@@ -62,16 +64,15 @@ func gitIgnored(root, path string) bool {
 // to the next heading of the same or a higher level.
 func sectionText(text, heading string) (string, bool) {
 	ls := lines(text)
-	head := regexp.MustCompile(`^(#{1,6}) (.*)$`)
 	for i, l := range ls {
-		m := head.FindStringSubmatch(l)
+		m := mdHeadingRe.FindStringSubmatch(l)
 		if m == nil || !strings.Contains(m[2], heading) {
 			continue
 		}
 		level := len(m[1])
 		var body []string
 		for _, n := range ls[i+1:] {
-			if nm := regexp.MustCompile(`^(#{1,6}) `).FindStringSubmatch(n); nm != nil && len(nm[1]) <= level {
+			if nm := mdHeadingPrefix.FindStringSubmatch(n); nm != nil && len(nm[1]) <= level {
 				break
 			}
 			body = append(body, n)
@@ -95,12 +96,26 @@ func tableRows(text string) [][]string {
 	return rows
 }
 
-func symbolExists(root string, files []string, sym string) bool {
+type sourceCache struct {
+	root  string
+	texts map[string]string
+}
+
+func (sc *sourceCache) read(relPath string) string {
+	if s, ok := sc.texts[relPath]; ok {
+		return s
+	}
+	s := readFile(filepath.Join(sc.root, relPath))
+	sc.texts[relPath] = s
+	return s
+}
+
+func symbolExists(sc *sourceCache, files []string, sym string) bool {
 	for _, f := range files {
 		if strings.HasSuffix(f, ".md") {
 			continue
 		}
-		if strings.Contains(readFile(filepath.Join(root, f)), sym) {
+		if strings.Contains(sc.read(f), sym) {
 			return true
 		}
 	}
@@ -109,7 +124,7 @@ func symbolExists(root string, files []string, sym string) bool {
 
 // checkRegistry: registries (invariants, fixtures) point at code. A pointer
 // to nothing is a claim with no checker behind it.
-func checkRegistry(root, relPath string, requireInvID bool, files []string) []string {
+func checkRegistry(root, relPath string, requireInvID bool, files []string, sc *sourceCache) []string {
 	text := readFile(filepath.Join(root, relPath))
 	rows := tableRows(text)
 	if len(rows) < 2 {
@@ -145,7 +160,7 @@ func checkRegistry(root, relPath string, requireInvID bool, files []string) []st
 				if !exists(filepath.Join(root, target)) {
 					probs = append(probs, fmt.Sprintf("%s: `%s` points at missing path `%s`", relPath, key, tok))
 				}
-			} else if !symbolExists(root, files, tok) {
+			} else if !symbolExists(sc, files, tok) {
 				probs = append(probs, fmt.Sprintf("%s: `%s` points at `%s`, which appears in no source file", relPath, key, tok))
 			}
 		}
@@ -153,7 +168,12 @@ func checkRegistry(root, relPath string, requireInvID bool, files []string) []st
 	return probs
 }
 
-func checkGlossary(root, ctxPath string, dirs, files []string) []string {
+type glossaryTerm struct {
+	term string
+	re   *regexp.Regexp
+}
+
+func checkGlossary(root, ctxPath string, dirs, files []string, sc *sourceCache) []string {
 	if len(dirs) == 0 {
 		return nil
 	}
@@ -170,30 +190,52 @@ func checkGlossary(root, ctxPath string, dirs, files []string) []string {
 	if col < 0 {
 		return nil
 	}
-	var terms []string
+	var terms []glossaryTerm
 	for _, r := range rows[1:] {
 		if col < len(r) && !strings.Contains(strings.Join(r, ""), Placeholder) {
 			for _, m := range backtick.FindAllStringSubmatch(r[col], -1) {
-				terms = append(terms, m[1])
+				t := m[1]
+				terms = append(terms, glossaryTerm{
+					term: t,
+					re:   regexp.MustCompile(`(^|[^\w])` + regexp.QuoteMeta(t) + `([^\w]|$)`),
+				})
 			}
 		}
 	}
+	if len(terms) == 0 {
+		return nil
+	}
+	cleanDirs := make([]string, len(dirs))
+	for i, d := range dirs {
+		cleanDirs[i] = strings.TrimRight(d, "/")
+	}
 	var probs []string
+	var candidates []glossaryTerm
 	for _, f := range files {
 		in := false
-		for _, d := range dirs {
-			d = strings.TrimRight(d, "/")
+		for _, d := range cleanDirs {
 			if f == d || strings.HasPrefix(f, d+"/") {
 				in = true
+				break
 			}
 		}
 		if !in {
 			continue
 		}
-		for i, line := range lines(readFile(filepath.Join(root, f))) {
-			for _, term := range terms {
-				if regexp.MustCompile(`(^|[^\w])` + regexp.QuoteMeta(term) + `([^\w]|$)`).MatchString(line) {
-					probs = append(probs, fmt.Sprintf("%s:%d: uses `%s`, which %s lists under 避免", f, i+1, term, ctxPath))
+		content := sc.read(f)
+		candidates = candidates[:0]
+		for _, gt := range terms {
+			if strings.Contains(content, gt.term) {
+				candidates = append(candidates, gt)
+			}
+		}
+		if len(candidates) == 0 {
+			continue
+		}
+		for i, line := range lines(content) {
+			for _, gt := range candidates {
+				if gt.re.MatchString(line) {
+					probs = append(probs, fmt.Sprintf("%s:%d: uses `%s`, which %s lists under 避免", f, i+1, gt.term, ctxPath))
 				}
 			}
 		}
@@ -243,8 +285,9 @@ func CheckDocs(root string, cfg *Config, w io.Writer) error {
 	} else if n := len(lines(strings.TrimRight(agents, "\n"))); n > d.AgentsMaxLines {
 		probs = append(probs, fmt.Sprintf("%s has %d lines > %d: it is a map, move detail into %s or into a mechanical check", d.Agents, n, d.AgentsMaxLines, d.Playbook))
 	}
+	files := TrackedFiles(root)
 	top := map[string]bool{}
-	for _, f := range TrackedFiles(root) {
+	for _, f := range files {
 		top[strings.SplitN(f, "/", 2)[0]] = true
 	}
 	legacy := map[string]bool{}
@@ -255,7 +298,6 @@ func CheckDocs(root string, cfg *Config, w io.Writer) error {
 	if len(maps) == 0 {
 		maps = []string{d.Agents, d.Fixtures, d.Invariants}
 	}
-	files := TrackedFiles(root)
 	checked, followed := 0, 0
 	var renames map[string]string
 	for _, relPath := range files {
@@ -312,9 +354,10 @@ func CheckDocs(root string, cfg *Config, w io.Writer) error {
 	if body, ok := sectionText(readFile(filepath.Join(root, d.Plan)), d.DecisionsHeading); ok {
 		probs = append(probs, decisionProblems(d.Plan, d.DecisionsHeading, body)...)
 	}
-	probs = append(probs, checkRegistry(root, d.Invariants, true, files)...)
-	probs = append(probs, checkRegistry(root, d.Fixtures, false, files)...)
-	probs = append(probs, checkGlossary(root, d.Glossary, d.GlossarySourceDirs, files)...)
+	sc := &sourceCache{root: root, texts: map[string]string{}}
+	probs = append(probs, checkRegistry(root, d.Invariants, true, files, sc)...)
+	probs = append(probs, checkRegistry(root, d.Fixtures, false, files, sc)...)
+	probs = append(probs, checkGlossary(root, d.Glossary, d.GlossarySourceDirs, files, sc)...)
 	note := ""
 	if followed > 0 {
 		note = fmt.Sprintf(", %d moved link(s) in historical documents followed", followed)

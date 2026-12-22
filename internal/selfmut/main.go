@@ -92,8 +92,8 @@ var mutants = []mutant{
 	{"decisions unscoped", "docs.go", "\tif body, ok := sectionText(readFile(filepath.Join(root, d.Plan)), d.DecisionsHeading); ok {", "\tif body, ok := readFile(filepath.Join(root, d.Plan)), true; ok {"},
 	{"duplicate decision ids accepted", "docs.go", "\t\tif seen[id] {", "\t\tif false {"},
 	{"numbered decisions unordered", "docs.go", "\t\t\tif n <= last {", "\t\t\tif false {"},
-	{"registry symbol ignored", "docs.go", "\t\t\t} else if !symbolExists(root, files, tok) {", "\t\t\t} else if false {"},
-	{"glossary ignored", "docs.go", "\t\t\t\tif regexp.MustCompile(`(^|[^\\w])` + regexp.QuoteMeta(term) + `([^\\w]|$)`).MatchString(line) {", "\t\t\t\tif false && regexp.MustCompile(term).MatchString(line) {"},
+	{"registry symbol ignored", "docs.go", "\t\t\t} else if !symbolExists(sc, files, tok) {", "\t\t\t} else if false {"},
+	{"glossary ignored", "docs.go", "\t\t\t\tif gt.re.MatchString(line) {", "\t\t\t\tif false && gt.re.MatchString(line) {"},
 	// boundaries, config, versions, hooks
 	{"boundary ignored", "check.go", "\t\t\t\t\tif re.MatchString(line) {\n\t\t\t\t\t\tprobs = append(probs, fmt.Sprintf(\"%s:%d: [%s]", "\t\t\t\t\tif false && re.MatchString(line) {\n\t\t\t\t\t\tprobs = append(probs, fmt.Sprintf(\"%s:%d: [%s]"},
 	{"unknown keys accepted", "config.go", "\tif undecoded := md.Undecoded(); len(undecoded) > 0 {", "\tif undecoded := md.Undecoded(); false {\n\t\t_ = undecoded"},
@@ -189,6 +189,14 @@ var mutants = []mutant{
 	{"explicit zero timeout overwritten", "config.go", "\t\tif i < len(raw.Gate.Step) && raw.Gate.Step[i].TimeoutS != nil {\n\t\t\tc.Gate.Step[i].TimeoutS = *raw.Gate.Step[i].TimeoutS\n\t\t} else {", "\t\tif i < len(raw.Gate.Step) && raw.Gate.Step[i].TimeoutS != nil && *raw.Gate.Step[i].TimeoutS > 0 {\n\t\t\tc.Gate.Step[i].TimeoutS = *raw.Gate.Step[i].TimeoutS\n\t\t} else {"},
 	{"step log buffered until exit", "gate.go", "\tlogFile, _ := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)\n\tvar stream io.Writer\n\tif logFile != nil {\n\t\tstream = logFile\n\t}", "\tlogFile, _ := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)\n\tvar stream io.Writer"},
 	{"cargo retry loses target", "gate.go", "\t\t\tif target != \"\" {\n\t\t\t\treturn target + \" -- --exact \" + q\n\t\t\t}", "\t\t\tif false && target != \"\" {\n\t\t\t\treturn target + \" -- --exact \" + q\n\t\t\t}"},
+	// escaped descendants, custom-prefix sync filtering, huacnlee/cargo, cache GC, parallel gate waves
+	{"escaped setsid descendant survives tree kill", "util.go", "\t\tif opts.KillTree {\n\t\t\tif childGroupAlive(pid) {\n\t\t\t\tterminateChildGroup(pid, procKillGrace)\n\t\t\t}\n\t\t\tterminateTaggedProcs(token, procKillGrace)\n\t\t}", "\t\tif false && opts.KillTree {\n\t\t\t_ = token\n\t\t}"},
+	{"custom ref prefix not filtered before push", "publish.go", "\tfor _, p := range prefixes {\n\t\tlsArgs = append(lsArgs, strings.TrimSuffix(p, \"/\")+\"/*\")\n\t}", "\t_ = prefixes\n\tlsArgs = append(lsArgs, \"refs/keel/*\")"},
+	{"huacnlee cargo still receives CARGO_TARGET_DIR", "runner.go", "\t\t\tif k == \"CARGO_TARGET_DIR\" && cargoIgnoresTargetDir() {", "\t\t\tif false && k == \"CARGO_TARGET_DIR\" && cargoIgnoresTargetDir() {"},
+	{"cache clean removes without apply", "cache.go", "\tif !o.apply {\n\t\tfor _, e := range plan.remove {", "\tif false {\n\t\tfor _, e := range plan.remove {"},
+	{"cache keep list ignored", "cache.go", "\t\tif e.kept {\n\t\t\tplan.keep = append(plan.keep, e)", "\t\tif false && e.kept {\n\t\t\tplan.keep = append(plan.keep, e)"},
+	{"cache size budget ignored", "cache.go", "\tif maxSizeMB > 0 {\n\t\tlimit := int64(maxSizeMB) * 1024 * 1024", "\tif false && maxSizeMB > 0 {\n\t\tlimit := int64(maxSizeMB) * 1024 * 1024"},
+	{"parallel wave runs sequentially", "gate.go", "\t\tif len(wave) == 1 {", "\t\tif true || len(wave) == 1 {"},
 }
 
 func main() {

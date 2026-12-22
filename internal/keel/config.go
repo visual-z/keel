@@ -23,6 +23,7 @@ type Config struct {
 	Docs     DocsSection
 	Mutate   MutateSection
 	Sync     SyncSection
+	Cache    CacheSection
 	Worktree WorktreeSection
 	Boundary BoundarySection
 }
@@ -85,6 +86,9 @@ type GateStep struct {
 	// database, the network). Recorded for a card, a failure that the card's
 	// anchor fails too is shown as `name=N(base)` and does not block.
 	External bool `toml:"external"`
+	// Parallel: consecutive steps with parallel = true run concurrently in one
+	// wave; any step with parallel = false acts as a sequential barrier.
+	Parallel bool `toml:"parallel"`
 }
 
 // RedConfig says how to run one selection of tests. [red] is the default
@@ -156,10 +160,26 @@ type SyncSection struct {
 	// Auto: the pre-push hook also pushes the evidence for what is being
 	// pushed (default true). It never blocks a push.
 	Auto *bool `toml:"auto"`
+	// TimeoutS limits each git network transfer in sync and pre-push
+	// (default 120s; explicit 0 = unlimited), so a stalled remote never hangs push.
+	TimeoutS int `toml:"timeout_s"`
 }
 
 type MutateSection struct {
 	Command []string `toml:"command"`
+}
+
+// CacheSection governs automatic and manual pruning of .keel/cache.
+type CacheSection struct {
+	// MaxAgeDays evicts top-level entries in .keel/cache untouched for longer
+	// than this many days (default 14; explicit 0 = unlimited).
+	MaxAgeDays int `toml:"max_age_days"`
+	// MaxSizeMB caps total .keel/cache disk usage by evicting oldest-modified
+	// entries first (default 10240 = 10 GiB; explicit 0 = unlimited).
+	MaxSizeMB int `toml:"max_size_mb"`
+	// Keep lists top-level entry names in .keel/cache protected from automatic
+	// pruning (e.g. ["bin"] for pinned helper binaries).
+	Keep []string `toml:"keep"`
 }
 
 // WorktreeSection configures `keel worktree add`. keel never guesses stack
@@ -282,6 +302,7 @@ func orStr(v, def string) string {
 const (
 	defaultTimeoutS     = 1800
 	defaultIdleTimeoutS = 600
+	defaultSyncTimeoutS = 120
 )
 
 func (c *Config) resolveTimeouts(text string) {
@@ -298,6 +319,13 @@ func (c *Config) resolveTimeouts(text string) {
 			TimeoutS     *int `toml:"timeout_s"`
 			IdleTimeoutS *int `toml:"idle_timeout_s"`
 		} `toml:"red"`
+		Sync struct {
+			TimeoutS *int `toml:"timeout_s"`
+		} `toml:"sync"`
+		Cache struct {
+			MaxAgeDays *int `toml:"max_age_days"`
+			MaxSizeMB  *int `toml:"max_size_mb"`
+		} `toml:"cache"`
 	}
 	_, _ = toml.Decode(text, &raw)
 
@@ -306,6 +334,15 @@ func (c *Config) resolveTimeouts(text string) {
 	}
 	if raw.Red.IdleTimeoutS == nil {
 		c.Red.IdleTimeoutS = defaultIdleTimeoutS
+	}
+	if raw.Sync.TimeoutS == nil {
+		c.Sync.TimeoutS = defaultSyncTimeoutS
+	}
+	if raw.Cache.MaxAgeDays == nil {
+		c.Cache.MaxAgeDays = defaultCacheMaxAgeDays
+	}
+	if raw.Cache.MaxSizeMB == nil {
+		c.Cache.MaxSizeMB = defaultCacheMaxSizeMB
 	}
 
 	gateTimeout := defaultTimeoutS

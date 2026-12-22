@@ -36,12 +36,19 @@ type Result struct {
 
 // RunOpts configures one child execution.
 type RunOpts struct {
+	Ctx         context.Context // optional external cancellation context
 	Dir         string
 	Env         []string
 	Timeout     time.Duration // wall-clock timeout (0 = unlimited)
 	IdleTimeout time.Duration // silence timeout across stdout+stderr (0 = unlimited)
 	Input       string
 	Stream      io.Writer // optional live tee writer for combined stdout+stderr
+	// KillTree tags the child with a unique KEEL_RUN_ID token and sweeps both
+	// its process group and any setsid/setpgid escaped descendants on timeout,
+	// signal, or step exit. Used for gate steps, verify-red, and prepare runs.
+	KillTree    bool
+	Heartbeat   time.Duration // optional periodic progress callback interval
+	OnHeartbeat func(elapsed, idle time.Duration, lastLine string)
 }
 
 // Run executes a command in an isolated session (detached from /dev/tty, with
@@ -51,18 +58,42 @@ func Run(dir string, env []string, timeout time.Duration, input string, name str
 	return RunWith(RunOpts{Dir: dir, Env: env, Timeout: timeout, Input: input}, name, args...)
 }
 
-// RunWith executes a command with full timeout, idle-stall and live-stream options.
+func withEnvOverride(base []string, key, val string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(base)+1)
+	for _, kv := range base {
+		if !strings.HasPrefix(kv, prefix) {
+			out = append(out, kv)
+		}
+	}
+	return append(out, prefix+val)
+}
+
+// RunWith executes a command with full timeout, idle-stall, process-tree
+// cleanup, live-stream and heartbeat options.
 func RunWith(opts RunOpts, name string, args ...string) (Result, error) {
 	installSignalCleanup()
-	ctx := context.Background()
+	baseCtx := opts.Ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx := baseCtx
 	var cancel context.CancelFunc
 	if opts.Timeout > 0 {
-		ctx, cancel = context.WithTimeout(ctx, opts.Timeout)
+		ctx, cancel = context.WithTimeout(baseCtx, opts.Timeout)
 		defer cancel()
 	}
 	cmd := exec.Command(name, args...)
 	cmd.Dir = opts.Dir
-	if opts.Env != nil {
+	token := ""
+	if opts.KillTree {
+		token = nextRunToken()
+		baseEnv := opts.Env
+		if baseEnv == nil {
+			baseEnv = os.Environ()
+		}
+		cmd.Env = withEnvOverride(baseEnv, runTokenEnv, token)
+	} else if opts.Env != nil {
 		cmd.Env = opts.Env
 	}
 	if opts.Input != "" {
@@ -74,23 +105,26 @@ func RunWith(opts RunOpts, name string, args ...string) (Result, error) {
 	var stdout, combined bytes.Buffer
 	var mu sync.Mutex
 	var lastActivity atomic.Int64
-	lastActivity.Store(time.Now().UnixNano())
-	cmd.Stdout = &lockedWriter{mu: &mu, bufs: []*bytes.Buffer{&stdout, &combined}, stream: opts.Stream, activity: &lastActivity}
-	cmd.Stderr = &lockedWriter{mu: &mu, bufs: []*bytes.Buffer{&combined}, stream: opts.Stream, activity: &lastActivity}
+	start := time.Now()
+	lastActivity.Store(start.UnixNano())
+	var lastLine string
+	var partial bytes.Buffer
+	cmd.Stdout = &lockedWriter{mu: &mu, bufs: []*bytes.Buffer{&stdout, &combined}, stream: opts.Stream, activity: &lastActivity, lastLine: &lastLine, partial: &partial}
+	cmd.Stderr = &lockedWriter{mu: &mu, bufs: []*bytes.Buffer{&combined}, stream: opts.Stream, activity: &lastActivity, lastLine: &lastLine, partial: &partial}
 	configureChildProc(cmd)
 	cmd.WaitDelay = procWaitDelay
 	if err := cmd.Start(); err != nil {
 		return Result{}, err
 	}
 	pid := cmd.Process.Pid
-	registerChild(pid)
+	registerChildToken(pid, token)
 	defer unregisterChild(pid)
 
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 
 	var idleCh chan struct{}
-	stopIdle := make(chan struct{})
+	stopBg := make(chan struct{})
 	if opts.IdleTimeout > 0 {
 		idleCh = make(chan struct{})
 		go func() {
@@ -103,7 +137,7 @@ func RunWith(opts RunOpts, name string, args ...string) (Result, error) {
 				}
 				timer := time.NewTimer(rem)
 				select {
-				case <-stopIdle:
+				case <-stopBg:
 					timer.Stop()
 					return
 				case <-timer.C:
@@ -111,29 +145,68 @@ func RunWith(opts RunOpts, name string, args ...string) (Result, error) {
 			}
 		}()
 	}
+	if opts.Heartbeat > 0 && opts.OnHeartbeat != nil {
+		go func() {
+			ticker := time.NewTicker(opts.Heartbeat)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopBg:
+					return
+				case now := <-ticker.C:
+					mu.Lock()
+					ll := lastLine
+					if ll == "" && partial.Len() > 0 {
+						ll = strings.TrimSpace(stripANSI(partial.String()))
+					}
+					mu.Unlock()
+					idle := time.Duration(now.UnixNano() - lastActivity.Load())
+					if idle < 0 {
+						idle = 0
+					}
+					opts.OnHeartbeat(now.Sub(start), idle, ll)
+				}
+			}
+		}()
+	}
 
 	var waitErr error
-	timedOut, idleTimedOut := false, false
+	timedOut, idleTimedOut, canceled := false, false, false
 	select {
 	case waitErr = <-done:
-		close(stopIdle)
+		close(stopBg)
+		if opts.KillTree {
+			if childGroupAlive(pid) {
+				terminateChildGroup(pid, procKillGrace)
+			}
+			terminateTaggedProcs(token, procKillGrace)
+		}
 	case <-ctx.Done():
-		close(stopIdle)
-		timedOut = true
+		close(stopBg)
+		if baseCtx.Err() != nil {
+			canceled = true
+		} else {
+			timedOut = true
+		}
 		terminateChildGroup(pid, procKillGrace)
 		forceKillChildGroup(pid)
+		terminateTaggedProcs(token, procKillGrace)
 		waitErr = <-done
 	case <-idleCh:
-		close(stopIdle)
+		close(stopBg)
 		timedOut = true
 		idleTimedOut = true
 		terminateChildGroup(pid, procKillGrace)
 		forceKillChildGroup(pid)
+		terminateTaggedProcs(token, procKillGrace)
 		waitErr = <-done
 	}
 	res := Result{Out: combined.String(), Stdout: stdout.String(), TimedOut: timedOut, IdleTimedOut: idleTimedOut}
-	if timedOut {
+	if timedOut || canceled {
 		res.Code = -1
+		if canceled {
+			res.Signaled = true
+		}
 		return res, nil
 	}
 	if cmd.ProcessState != nil {
@@ -156,6 +229,8 @@ type lockedWriter struct {
 	bufs     []*bytes.Buffer
 	stream   io.Writer
 	activity *atomic.Int64
+	lastLine *string
+	partial  *bytes.Buffer
 }
 
 func (w *lockedWriter) Write(p []byte) (int, error) {
@@ -169,6 +244,18 @@ func (w *lockedWriter) Write(p []byte) (int, error) {
 	}
 	if w.stream != nil {
 		_, _ = w.stream.Write(p)
+	}
+	if w.lastLine != nil && w.partial != nil {
+		for _, ch := range p {
+			if ch == '\n' || ch == '\r' {
+				if line := strings.TrimSpace(stripANSI(w.partial.String())); line != "" {
+					*w.lastLine = line
+				}
+				w.partial.Reset()
+			} else if w.partial.Len() < 512 {
+				w.partial.WriteByte(ch)
+			}
+		}
 	}
 	return len(p), nil
 }
@@ -210,10 +297,15 @@ var ansi = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]`)
 
 func stripANSI(s string) string { return ansi.ReplaceAllString(s, "") }
 
+var globCache sync.Map
+
 // globRegexp compiles a path glob. `*` crosses directories (fnmatch
 // semantics, which every keel.toml was written against); `**/` also matches
 // zero leading directories.
 func globRegexp(pat string) *regexp.Regexp {
+	if cached, ok := globCache.Load(pat); ok {
+		return cached.(*regexp.Regexp)
+	}
 	var b strings.Builder
 	b.WriteString("^")
 	for i := 0; i < len(pat); i++ {
@@ -239,7 +331,9 @@ func globRegexp(pat string) *regexp.Regexp {
 		}
 	}
 	b.WriteString("$")
-	return regexp.MustCompile(b.String())
+	re := regexp.MustCompile(b.String())
+	globCache.Store(pat, re)
+	return re
 }
 
 func GlobMatch(path string, patterns []string) bool {

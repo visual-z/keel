@@ -56,6 +56,7 @@ func NewWorktree(root, rev string, red RedConfig) (*Worktree, error) {
 			Env:         TestEnv(root, red, true, ""),
 			Timeout:     time.Duration(red.TimeoutS) * time.Second,
 			IdleTimeout: time.Duration(red.IdleTimeoutS) * time.Second,
+			KillTree:    true,
 		}, red.Prepare[0], red.Prepare[1:]...)
 		if err != nil || res.Code != 0 {
 			w.Close()

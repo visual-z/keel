@@ -2,15 +2,18 @@ package keel
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -312,8 +315,13 @@ var existingRe = regexp.MustCompile(`^\{existing:(.+)\}$`)
 //	{filter}            the claim text, as one argument
 //	{args}              the claim text split with shell rules (`-p crate name::`)
 //	{junit}             path of the JUnit report this run must write
+//	{cache}             path of the repository's .keel/cache directory
 //	{existing:a,b}      the listed paths that exist in the run directory
 func BuildCommand(template []string, filter, junit, cwd string) ([]string, error) {
+	return buildCommandWithCache(template, filter, junit, "", cwd)
+}
+
+func buildCommandWithCache(template []string, filter, junit, cache, cwd string) ([]string, error) {
 	hasSel := false
 	for _, a := range template {
 		if strings.Contains(a, "{filter}") || a == "{args}" {
@@ -324,6 +332,7 @@ func BuildCommand(template []string, filter, junit, cwd string) ([]string, error
 		return nil, failf("red.command must contain a `{filter}` or `{args}` argument")
 	}
 	var cmd []string
+	repl := strings.NewReplacer("{filter}", filter, "{junit}", junit, "{cache}", cache)
 	for _, a := range template {
 		switch {
 		case a == "{args}":
@@ -339,7 +348,7 @@ func BuildCommand(template []string, filter, junit, cwd string) ([]string, error
 				}
 			}
 		default:
-			cmd = append(cmd, strings.NewReplacer("{filter}", filter, "{junit}", junit).Replace(a))
+			cmd = append(cmd, repl.Replace(a))
 		}
 	}
 	return cmd, nil
@@ -394,22 +403,60 @@ func ShellSplit(s string) ([]string, error) {
 	return out, nil
 }
 
+var cargoSharedCache sync.Map // cargo binary path -> bool
+
+// cargoIgnoresTargetDir detects cargo builds (such as huacnlee/cargo) that
+// manage their own content-addressed shared target store and ignore
+// CARGO_TARGET_DIR with a warning. Under such cargo, omitting CARGO_TARGET_DIR
+// avoids both warning noise and wrapper scripts looking in .keel/cache while
+// cargo writes outputs into ./target.
+//
+// Override with KEEL_CARGO_TARGET_DIR=keep or =omit.
+func cargoIgnoresTargetDir() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("KEEL_CARGO_TARGET_DIR"))) {
+	case "keep":
+		return false
+	case "omit":
+		return true
+	}
+	bin, err := exec.LookPath("cargo")
+	if err != nil {
+		return false
+	}
+	if cached, ok := cargoSharedCache.Load(bin); ok {
+		return cached.(bool)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin, "--version").CombinedOutput()
+	shared := err == nil && strings.Contains(string(out), "huacnlee/cargo")
+	cargoSharedCache.Store(bin, shared)
+	return shared
+}
+
 // TestEnv: `isolated` runs happen in throwaway worktrees and may use red.env
 // (a private build cache). The working tree never does: a cache shared with
 // a fault-injected checkout hands it the faulty build, because build tools
 // compare mtimes and a fresh checkout's sources look older than the cache.
+//
+// KEEL_CACHE is always exposed pointing at .keel/cache so non-Cargo tools
+// (e.g. xcodebuild DerivedData or pinned helper binaries) can cache outside
+// CARGO_TARGET_DIR without colliding with cargo's target directory handling.
 func TestEnv(root string, red RedConfig, isolated bool, junit string) []string {
 	env := os.Environ()
+	cache := cacheDirOf(root)
 	// Coloured summaries break count parsers and turn a real red into "matched 0".
-	env = append(env, "NO_COLOR=1", "FORCE_COLOR=0", "CARGO_TERM_COLOR=never")
+	env = append(env, "NO_COLOR=1", "FORCE_COLOR=0", "CARGO_TERM_COLOR=never", "KEEL_CACHE="+cache)
 	if os.Getenv("CI") == "" {
 		env = append(env, "CI=1")
 	}
 	if isolated {
-		cache := filepath.Join(root, ".keel", "cache")
 		_ = os.MkdirAll(cache, 0o755)
 		for k, v := range red.Env {
-			env = append(env, k+"="+strings.NewReplacer("{cache}", cache, "{junit}", junit).Replace(v))
+			if k == "CARGO_TARGET_DIR" && cargoIgnoresTargetDir() {
+				continue
+			}
+			env = withEnvOverride(env, k, strings.NewReplacer("{cache}", cache, "{junit}", junit).Replace(v))
 		}
 	}
 	return env
@@ -432,9 +479,20 @@ func RunFilterStream(root string, red RedConfig, tree, filter string, stream io.
 	if err != nil {
 		return RunOutcome{}, err
 	}
-	defer os.RemoveAll(junitDir)
+	registerTempDir(junitDir)
+	defer func() {
+		unregisterTempDir(junitDir)
+		_ = os.RemoveAll(junitDir)
+	}()
 	junit := filepath.Join(junitDir, "report.xml")
-	cmd, err := BuildCommand(red.Command, filter, junit, cwd)
+	cache := cacheDirOf(root)
+	for _, a := range red.Command {
+		if strings.Contains(a, "{cache}") {
+			_ = os.MkdirAll(cache, 0o755)
+			break
+		}
+	}
+	cmd, err := buildCommandWithCache(red.Command, filter, junit, cache, cwd)
 	if err != nil {
 		return RunOutcome{}, err
 	}
@@ -445,6 +503,7 @@ func RunFilterStream(root string, red RedConfig, tree, filter string, stream io.
 		Timeout:     time.Duration(red.TimeoutS) * time.Second,
 		IdleTimeout: time.Duration(red.IdleTimeoutS) * time.Second,
 		Stream:      stream,
+		KillTree:    true,
 	}, cmd[0], cmd[1:]...)
 	if err != nil {
 		return RunOutcome{}, failf("cannot run `%s` in %s: %v", cmd[0], cwd, err)

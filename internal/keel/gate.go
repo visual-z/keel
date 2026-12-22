@@ -2,6 +2,7 @@ package keel
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -9,8 +10,11 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
+
+var gateHeartbeatInterval = 30 * time.Second
 
 type gateOpts struct {
 	record    string
@@ -41,6 +45,40 @@ func runOrder(steps []GateStep) []int {
 		}
 	}
 	return append(first, rest...)
+}
+
+// stepWaves groups consecutive parallelisable steps into concurrent waves:
+// leading preflight steps always form one read-only wave, and consecutive
+// project steps marked `parallel = true` form waves separated by sequential
+// barriers.
+func stepWaves(steps []GateStep, order []int) [][]int {
+	var waves [][]int
+	for pos := 0; pos < len(order); {
+		idx := order[pos]
+		if isPreflight(steps[idx]) {
+			wave := []int{idx}
+			pos++
+			for pos < len(order) && isPreflight(steps[order[pos]]) {
+				wave = append(wave, order[pos])
+				pos++
+			}
+			waves = append(waves, wave)
+			continue
+		}
+		if steps[idx].Parallel {
+			wave := []int{idx}
+			pos++
+			for pos < len(order) && !isPreflight(steps[order[pos]]) && steps[order[pos]].Parallel {
+				wave = append(wave, order[pos])
+				pos++
+			}
+			waves = append(waves, wave)
+			continue
+		}
+		waves = append(waves, []int{idx})
+		pos++
+	}
+	return waves
 }
 
 // linkAll: a worktree that runs the whole gate needs every profile's linked
@@ -140,12 +178,11 @@ func Gate(root string, cfg *Config, o gateOpts, w io.Writer) error {
 		return err
 	}
 	pruneLogs(logs, maxGateLogs)
+	autoPruneCache(root, cfg, w)
 	// The pid keeps two gates started in the same second in one worktree
 	// (two sessions, or --staged beside a plain run) from sharing logs.
 	stamp := fmt.Sprintf("%s-%d", time.Now().Format("20060102-150405"), os.Getpid())
-	var notes []string
-	results := make([]string, len(cfg.Gate.Step))
-	ok := true
+	var selected []int
 	for _, i := range runOrder(cfg.Gate.Step) {
 		step := cfg.Gate.Step[i]
 		if step.Tier != "" && step.Tier != o.tier {
@@ -157,31 +194,62 @@ func Gate(root string, cfg *Config, o gateOpts, w io.Writer) error {
 		if len(step.Cmd) == 0 {
 			return failf("gate step `%s` has no cmd", step.Name)
 		}
-		fmt.Fprintf(w, "gate  %-12s %s\n", step.Name, strings.Join(step.Cmd, " "))
+		selected = append(selected, i)
+	}
+	var notes []string
+	results := make([]string, len(cfg.Gate.Step))
+	ok := true
+	var outMu sync.Mutex
+	writeOut := func(format string, a ...any) {
+		outMu.Lock()
+		defer outMu.Unlock()
+		fmt.Fprintf(w, format, a...)
+	}
+	execOne := func(ctx context.Context, i int) (string, []string, bool, error) {
+		step := cfg.Gate.Step[i]
+		var stepNotes []string
+		writeOut("gate  %-12s %s\n", step.Name, strings.Join(step.Cmd, " "))
 		start := time.Now()
 		logPath := filepath.Join(logs, stamp+"-"+step.Name+".log")
-		sr, err := runStep(root, cfg, tree, step, logPath, recording)
+		hb := func(elapsed, idle time.Duration, lastLine string) {
+			msg := fmt.Sprintf("      ... %-12s running %s (last output %s ago)", step.Name, formatAge(elapsed), formatAge(idle))
+			if lastLine != "" {
+				if len(lastLine) > 100 {
+					lastLine = lastLine[:100] + "…"
+				}
+				msg += ": " + lastLine
+			}
+			writeOut("%s\n", msg)
+		}
+		sr, err := runStep(ctx, root, cfg, tree, step, logPath, recording, hb)
 		if err != nil {
-			return err
+			return "", nil, false, err
+		}
+		if ctx.Err() != nil && sr.canceled {
+			return "", nil, false, nil
 		}
 		code, extra, failed := sr.code, sr.extra, sr.failed
 		if sr.timeoutTail != "" {
-			fmt.Fprintln(w, sr.timeoutTail)
+			writeOut("%s\n", sr.timeoutTail)
 		}
 		if code != 0 && len(failed) > 0 {
-			fmt.Fprintf(w, "      failed: %s\n", strings.Join(failed, "; "))
+			writeOut("      failed: %s\n", strings.Join(failed, "; "))
 		}
 		if code != 0 && step.Retries > 0 && len(failed) > 0 && len(failed) <= step.MaxFlaky {
-			flaky, err := retryFailed(root, cfg, tree, step, failed, sr.retryTargets, logPath, w)
+			var retryBuf bytes.Buffer
+			flaky, err := retryFailed(root, cfg, tree, step, failed, sr.retryTargets, logPath, &retryBuf)
+			if retryBuf.Len() > 0 {
+				writeOut("%s", retryBuf.String())
+			}
 			if err != nil {
-				return err
+				return "", nil, false, err
 			}
 			if len(flaky) == len(failed) {
 				code = 0
 				extra = strings.TrimSuffix(extra, "]")
 				extra = regexp.MustCompile(`/\d+f`).ReplaceAllString(extra, "/0f") + fmt.Sprintf("/%dflaky]", len(flaky))
 				for _, f := range flaky {
-					notes = append(notes, fmt.Sprintf("flaky: %s: %s (failed in the full run, passed alone %d time(s))", step.Name, f, step.Retries))
+					stepNotes = append(stepNotes, fmt.Sprintf("flaky: %s: %s (failed in the full run, passed alone %d time(s))", step.Name, f, step.Retries))
 				}
 			}
 		}
@@ -189,24 +257,77 @@ func Gate(root string, cfg *Config, o gateOpts, w io.Writer) error {
 		if code != 0 && step.External && anchor != "" {
 			wt, err := NewWorktree(root, anchor, cfg.Red)
 			if err != nil {
-				return err
+				return "", nil, false, err
 			}
-			baseRun, err := runStep(root, cfg, wt.Path, step, logPath+".base", recording)
+			baseRun, err := runStep(context.Background(), root, cfg, wt.Path, step, logPath+".base", recording, nil)
 			wt.Close()
 			if err != nil {
-				return err
+				return "", nil, false, err
 			}
 			base := baseRun.code
 			if base != 0 {
-				fmt.Fprintf(w, "      the card's anchor %s fails this step too (exit %d): not caused by this card\n", anchor[:12], base)
+				writeOut("      the card's anchor %s fails this step too (exit %d): not caused by this card\n", anchor[:12], base)
 				result += "(base)"
-				notes = append(notes, fmt.Sprintf("external: %s exits %d here and %d at the anchor %s", step.Name, code, base, anchor[:12]))
+				stepNotes = append(stepNotes, fmt.Sprintf("external: %s exits %d here and %d at the anchor %s", step.Name, code, base, anchor[:12]))
 				code = 0
 			}
 		}
-		results[i] = result
-		fmt.Fprintf(w, "      exit %d %s %.1fs  log: %s\n", code, extra, time.Since(start).Seconds(), rel(root, logPath))
-		if code != 0 {
+		writeOut("      %-12s exit %d %s %.1fs  log: %s\n", step.Name, code, extra, time.Since(start).Seconds(), rel(root, logPath))
+		return result, stepNotes, code == 0, nil
+	}
+	for _, wave := range stepWaves(cfg.Gate.Step, selected) {
+		if len(wave) == 1 {
+			res, stepNotes, passed, err := execOne(context.Background(), wave[0])
+			if err != nil {
+				return err
+			}
+			results[wave[0]] = res
+			notes = append(notes, stepNotes...)
+			if !passed {
+				ok = false
+				if !o.keepGoing {
+					break
+				}
+			}
+			continue
+		}
+		waveCtx, cancelWave := context.WithCancel(context.Background())
+		type waveOut struct {
+			idx    int
+			result string
+			notes  []string
+			passed bool
+			err    error
+		}
+		outs := make([]waveOut, len(wave))
+		var wg sync.WaitGroup
+		for pos, stepIdx := range wave {
+			wg.Add(1)
+			go func(slot, idx int) {
+				defer wg.Done()
+				res, stepNotes, passed, err := execOne(waveCtx, idx)
+				outs[slot] = waveOut{idx: idx, result: res, notes: stepNotes, passed: passed, err: err}
+				if (err != nil || !passed) && !o.keepGoing {
+					cancelWave()
+				}
+			}(pos, stepIdx)
+		}
+		wg.Wait()
+		cancelWave()
+		waveFailed := false
+		for _, wo := range outs {
+			if wo.err != nil {
+				return wo.err
+			}
+			if wo.result != "" {
+				results[wo.idx] = wo.result
+			}
+			notes = append(notes, wo.notes...)
+			if !wo.passed {
+				waveFailed = true
+			}
+		}
+		if waveFailed {
 			ok = false
 			if !o.keepGoing {
 				break
@@ -297,6 +418,7 @@ type stepOutcome struct {
 	failed       []string
 	retryTargets map[string]string
 	timeoutTail  string
+	canceled     bool
 }
 
 // runStep runs one gate step in tree, streams output live to logPath so an
@@ -305,13 +427,21 @@ type stepOutcome struct {
 //
 // keel itself, run as a step, learns from the environment that it is inside
 // a gate over tree, and which card is being recorded (see envGate).
-func runStep(root string, cfg *Config, tree string, step GateStep, logPath, recording string) (stepOutcome, error) {
+func runStep(ctx context.Context, root string, cfg *Config, tree string, step GateStep, logPath, recording string, onHeartbeat func(elapsed, idle time.Duration, lastLine string)) (stepOutcome, error) {
 	junitDir, _ := os.MkdirTemp("", "keel-junit-")
-	defer os.RemoveAll(junitDir)
+	registerTempDir(junitDir)
+	defer func() {
+		unregisterTempDir(junitDir)
+		_ = os.RemoveAll(junitDir)
+	}()
 	junit := filepath.Join(junitDir, "report.xml")
+	cache := cacheDirOf(root)
 	cmd := make([]string, len(step.Cmd))
 	for i, a := range step.Cmd {
-		cmd[i] = strings.ReplaceAll(a, "{junit}", junit)
+		if strings.Contains(a, "{cache}") {
+			_ = os.MkdirAll(cache, 0o755)
+		}
+		cmd[i] = strings.NewReplacer("{junit}", junit, "{cache}", cache).Replace(a)
 	}
 	logFile, _ := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	var stream io.Writer
@@ -321,12 +451,23 @@ func runStep(root string, cfg *Config, tree string, step GateStep, logPath, reco
 	isolated := filepath.Clean(tree) != filepath.Clean(root)
 	env := append(TestEnv(root, cfg.Red, isolated, junit), envGate+"="+tree, envRecording+"="+recording)
 	res, err := RunWith(RunOpts{
+		Ctx:         ctx,
 		Dir:         filepath.Join(tree, orStr(step.Cwd, ".")),
 		Env:         env,
 		Timeout:     time.Duration(step.TimeoutS) * time.Second,
 		IdleTimeout: time.Duration(step.IdleTimeoutS) * time.Second,
 		Stream:      stream,
+		KillTree:    true,
+		Heartbeat:   gateHeartbeatInterval,
+		OnHeartbeat: onHeartbeat,
 	}, cmd[0], cmd[1:]...)
+	if ctx.Err() != nil && res.Signaled {
+		if logFile != nil {
+			_, _ = logFile.WriteString("\nkeel: canceled after sibling step failed\n")
+			_ = logFile.Close()
+		}
+		return stepOutcome{code: -1, canceled: true}, nil
+	}
 	code := res.Code
 	switch {
 	case err != nil:

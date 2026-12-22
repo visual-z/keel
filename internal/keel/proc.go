@@ -1,6 +1,7 @@
 package keel
 
 import (
+	"fmt"
 	"os"
 	"os/signal"
 	"sync"
@@ -8,23 +9,34 @@ import (
 	"time"
 )
 
+const runTokenEnv = "KEEL_RUN_ID"
+
 // Subprocess and worktree lifecycle supervision. Every child runs in its own
 // session (pgid == pid, no controlling terminal), so signals sent only to keel
 // (an agent cancelling a background task, or a closed PTY sending SIGHUP) do
-// not reach the child automatically. Registering every active child and
-// throwaway worktree here ensures an interrupted keel terminates its whole
-// descendant process groups and removes temporary worktrees before exiting.
+// not reach the child automatically. Registering every active child, run token,
+// throwaway worktree, and temporary directory here ensures an interrupted keel
+// terminates its whole descendant tree (including setsid/setpgid escapees) and
+// removes temporary directories before exiting.
 var (
 	procKillGrace = 500 * time.Millisecond
 	procWaitDelay = 3 * time.Second
 
 	activeMu     sync.Mutex
-	activePIDs   = map[int]struct{}{}
+	activePIDs   = map[int]string{} // pid -> runToken ("" when tree-tagging is off)
 	shuttingDown atomic.Bool
+	runTokenSeq  atomic.Uint64
+
+	tempMu   sync.Mutex
+	tempDirs = map[string]struct{}{}
 
 	sigOnce   sync.Once
 	sigExitFn = os.Exit
 )
+
+func nextRunToken() string {
+	return fmt.Sprintf("%d-%d-%d", os.Getpid(), runTokenSeq.Add(1), time.Now().UnixNano())
+}
 
 func installSignalCleanup() {
 	sigOnce.Do(func() {
@@ -39,13 +51,18 @@ func installSignalCleanup() {
 }
 
 func registerChild(pid int) bool {
+	return registerChildToken(pid, "")
+}
+
+func registerChildToken(pid int, token string) bool {
 	activeMu.Lock()
 	if shuttingDown.Load() {
 		activeMu.Unlock()
 		terminateChildGroup(pid, procKillGrace)
+		terminateTaggedProcs(token, procKillGrace)
 		return false
 	}
-	activePIDs[pid] = struct{}{}
+	activePIDs[pid] = token
 	activeMu.Unlock()
 	return true
 }
@@ -56,22 +73,45 @@ func unregisterChild(pid int) {
 	activeMu.Unlock()
 }
 
+func registerTempDir(dir string) {
+	if dir == "" {
+		return
+	}
+	tempMu.Lock()
+	tempDirs[dir] = struct{}{}
+	tempMu.Unlock()
+}
+
+func unregisterTempDir(dir string) {
+	if dir == "" {
+		return
+	}
+	tempMu.Lock()
+	delete(tempDirs, dir)
+	tempMu.Unlock()
+}
+
 func cleanupOnSignal() {
 	shuttingDown.Store(true)
+	type active struct {
+		pid   int
+		token string
+	}
 	activeMu.Lock()
-	pids := make([]int, 0, len(activePIDs))
-	for pid := range activePIDs {
-		pids = append(pids, pid)
+	children := make([]active, 0, len(activePIDs))
+	for pid, tok := range activePIDs {
+		children = append(children, active{pid: pid, token: tok})
 	}
 	activeMu.Unlock()
 
 	var wg sync.WaitGroup
-	for _, pid := range pids {
+	for _, c := range children {
 		wg.Add(1)
-		go func(p int) {
+		go func(p int, tok string) {
 			defer wg.Done()
 			terminateChildGroup(p, procKillGrace)
-		}(pid)
+			terminateTaggedProcs(tok, procKillGrace)
+		}(c.pid, c.token)
 	}
 	wg.Wait()
 
@@ -80,4 +120,11 @@ func cleanupOnSignal() {
 		w.remove()
 	}
 	liveMu.Unlock()
+
+	tempMu.Lock()
+	for dir := range tempDirs {
+		_ = os.RemoveAll(dir)
+	}
+	tempDirs = map[string]struct{}{}
+	tempMu.Unlock()
 }

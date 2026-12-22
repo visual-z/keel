@@ -141,6 +141,12 @@ func freezeCheck(root string, cfg *Config, cards []string, staged bool, w io.Wri
 			}
 			continue
 		}
+		if old == card.Text {
+			if status == "done" && weight == "full" {
+				probs = append(probs, fmt.Sprintf("%s: first committed already `done` at %s; a full card needs a freeze point committed before the implementation", card.Rel, sha[:12]))
+			}
+			continue
+		}
 		frozen := ParseCard(old, card.Rel)
 		if frozen.Meta["status"] == "done" && weight == "full" {
 			probs = append(probs, fmt.Sprintf("%s: first committed already `done` at %s; a full card needs a freeze point committed before the implementation", card.Rel, sha[:12]))

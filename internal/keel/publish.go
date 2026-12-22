@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/BurntSushi/toml"
 )
@@ -288,10 +289,13 @@ func evidenceFor(root string, cfg *Config, revs []string) []string {
 		}
 	}
 	have := map[string]bool{}
-	for _, prefix := range sharedPrefixes(cfg) {
-		out, _ := Git(root, "for-each-ref", "--format=%(refname)", prefix)
+	prefixes := sharedPrefixes(cfg)
+	if len(prefixes) > 0 {
+		out, _ := Git(root, append([]string{"for-each-ref", "--format=%(refname)"}, prefixes...)...)
 		for _, r := range lines(out) {
-			have[r] = true
+			if r != "" {
+				have[r] = true
+			}
 		}
 	}
 	set := map[string]bool{}
@@ -301,11 +305,13 @@ func evidenceFor(root string, cfg *Config, revs []string) []string {
 		}
 	}
 	rels, receipts := map[string]bool{}, map[string]bool{}
+	res := newCommitResolver(root)
+	defer res.Close()
 	for _, c := range cards {
 		rels[c.Rel] = true
 		for _, red := range c.Reds {
-			if sha, ok := ResolveCommit(root, red.Revision); ok {
-				for _, prefix := range sharedPrefixes(cfg) {
+			if sha, ok := res.Resolve(red.Revision); ok {
+				for _, prefix := range prefixes {
 					add(prefix + sha)
 				}
 			}
@@ -345,18 +351,26 @@ func evidenceFor(root string, cfg *Config, revs []string) []string {
 	return out
 }
 
+func syncTimeout(cfg *Config) time.Duration {
+	if cfg == nil || cfg.Sync.TimeoutS <= 0 {
+		return 0
+	}
+	return time.Duration(cfg.Sync.TimeoutS) * time.Second
+}
+
 // fetchEvidence fetches every shared namespace: what others prove is never
 // private to this machine. Refs that differ here (a fault origin recorded
 // twice) are left as they are.
 func fetchEvidence(root string, cfg *Config, remote string) (string, bool) {
 	args := append([]string{"fetch", "--no-tags", "--no-write-fetch-head", remote}, refspecs(sharedPrefixes(cfg))...)
-	return gitTransfer(root, args)
+	return gitTransfer(root, args, syncTimeout(cfg))
 }
 
 // pushEvidence pushes the given refs (in batches, to stay under argument
 // limits), skipping refs the remote already holds at the same object id.
-func pushEvidence(root, remote string, refs []string) (string, bool) {
-	refs = filterUnpushedRefs(root, remote, refs)
+func pushEvidence(root string, cfg *Config, remote string, refs []string) (string, bool) {
+	timeout := syncTimeout(cfg)
+	refs = filterUnpushedRefs(root, remote, sharedPrefixes(cfg), refs, timeout)
 	var notes []string
 	for len(refs) > 0 {
 		n := min(len(refs), 200)
@@ -365,7 +379,7 @@ func pushEvidence(root, remote string, refs []string) (string, bool) {
 			args = append(args, r+":"+r) // no `+`: shared refs never move
 		}
 		refs = refs[n:]
-		note, ok := gitTransfer(root, args)
+		note, ok := gitTransfer(root, args, timeout)
 		if !ok {
 			return note, false
 		}
@@ -378,19 +392,27 @@ func pushEvidence(root, remote string, refs []string) (string, bool) {
 
 // filterUnpushedRefs drops refs that already exist on remote with the exact
 // same object id, so pre-push and sync do not re-send thousands of unchanged
-// refs in batches on every push. If ls-remote fails, every ref is kept so the
-// push itself reports the error.
-func filterUnpushedRefs(root, remote string, refs []string) []string {
+// refs in batches on every push. Queries every shared prefix (including custom
+// red.ref_prefix values such as refs/xeno/red/). If ls-remote fails or times
+// out, every ref is kept so the push itself reports the error.
+func filterUnpushedRefs(root, remote string, prefixes, refs []string, timeout time.Duration) []string {
 	if len(refs) == 0 {
 		return nil
 	}
+	if len(prefixes) == 0 {
+		prefixes = []string{"refs/keel/"}
+	}
+	lsArgs := []string{"ls-remote", remote}
+	for _, p := range prefixes {
+		lsArgs = append(lsArgs, strings.TrimSuffix(p, "/")+"/*")
+	}
 	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-	out, _, ok := GitIn(root, "", env, "ls-remote", remote, "refs/keel/*")
-	if !ok {
+	r, err := Run(root, env, timeout, "", "git", lsArgs...)
+	if err != nil || r.TimedOut || r.Code != 0 {
 		return refs
 	}
 	remoteOID := map[string]string{}
-	for _, l := range lines(out) {
+	for _, l := range lines(strings.TrimSpace(r.Stdout)) {
 		if f := strings.Fields(l); len(f) == 2 {
 			remoteOID[f[1]] = f[0]
 		}
@@ -398,7 +420,7 @@ func filterUnpushedRefs(root, remote string, refs []string) []string {
 	if len(remoteOID) == 0 {
 		return refs
 	}
-	localOut, ok := Git(root, "for-each-ref", "--format=%(refname) %(objectname)", "refs/keel/")
+	localOut, ok := Git(root, append([]string{"for-each-ref", "--format=%(refname) %(objectname)"}, prefixes...)...)
 	if !ok {
 		return refs
 	}
@@ -409,23 +431,30 @@ func filterUnpushedRefs(root, remote string, refs []string) []string {
 		}
 	}
 	var todo []string
-	for _, r := range refs {
-		if rOID, exists := remoteOID[r]; exists && localOID[r] != "" && rOID == localOID[r] {
+	for _, ref := range refs {
+		if rOID, exists := remoteOID[ref]; exists && localOID[ref] != "" && rOID == localOID[ref] {
 			continue
 		}
-		todo = append(todo, r)
+		todo = append(todo, ref)
 	}
 	return todo
 }
 
-// gitTransfer runs a fetch or push.
-func gitTransfer(root string, args []string) (string, bool) {
+// gitTransfer runs a fetch or push with an optional wall-clock timeout so a
+// stalled remote or proxy never hangs pre-push or sync indefinitely.
+func gitTransfer(root string, args []string, timeout time.Duration) (string, bool) {
 	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-	_, out, ok := GitIn(root, "", env, args...)
-	if ok {
+	r, err := Run(root, env, timeout, "", "git", args...)
+	if err != nil {
+		return err.Error(), false
+	}
+	if r.TimedOut {
+		return fmt.Sprintf("timed out after %ds", int(timeout.Seconds())), false
+	}
+	if r.Code == 0 {
 		return "", true
 	}
-	return transferOutcome(out)
+	return transferOutcome(strings.TrimSpace(r.Out))
 }
 
 // transferOutcome reads a failed fetch or push. A ref the other side has
@@ -487,7 +516,7 @@ func Sync(root string, cfg *Config, o syncOpts, w io.Writer) error {
 		published = n
 		refs := evidenceFor(root, cfg, []string{"HEAD"})
 		pushed = len(refs)
-		note, ok := pushEvidence(root, remote, refs)
+		note, ok := pushEvidence(root, cfg, remote, refs)
 		if !ok {
 			return failf("keel sync: cannot push evidence to %s (a host may need permission to create refs under refs/keel/):\n%s", remote, note)
 		}
@@ -549,7 +578,7 @@ func PrePush(root string, cfg *Config, remote string, stdin io.Reader, w io.Writ
 		fmt.Fprintf(w, "keel: evidence not pushed: %v\n", err)
 		return
 	}
-	if note, ok := pushEvidence(root, remote, evidenceFor(root, cfg, tips)); !ok {
+	if note, ok := pushEvidence(root, cfg, remote, evidenceFor(root, cfg, tips)); !ok {
 		fmt.Fprintf(w, "keel: evidence not pushed to %s (run `keel sync` later): %s\n", remote, strings.ReplaceAll(note, "\n", " "))
 	}
 }

@@ -143,6 +143,9 @@ func (at *closingAt) finishes(card *Card) bool {
 		if !ok {
 			continue
 		}
+		if old == card.Text {
+			return false
+		}
 		prev := ParseCard(old, card.Rel)
 		if s := prev.Meta["status"]; s == "done" || (s == "awaiting-author" && sameEvidence(prev, card)) {
 			return false

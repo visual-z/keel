@@ -210,3 +210,68 @@ func TestCleanupOnSignalTerminatesActiveChildProcessGroups(t *testing.T) {
 		t.Fatalf("child process group %d survived cleanupOnSignal", childPID)
 	}
 }
+
+func TestRunWithKillTreeTerminatesDetachedSetsidGrandchildOnExit(t *testing.T) {
+	oldGrace := procKillGrace
+	oldDelay := procWaitDelay
+	procKillGrace = 80 * time.Millisecond
+	procWaitDelay = 150 * time.Millisecond
+	t.Cleanup(func() {
+		procKillGrace = oldGrace
+		procWaitDelay = oldDelay
+	})
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "grandchild.pid")
+	t.Cleanup(func() {
+		if b, err := os.ReadFile(pidFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && pid > 0 {
+				_ = syscall.Kill(-pid, syscall.SIGKILL)
+			}
+		}
+	})
+
+	res, err := RunWith(RunOpts{
+		Dir:      dir,
+		Env:      append(os.Environ(), "KEEL_TEST_PIPE_HELPER=parent", "KEEL_TEST_HOLDER_PID="+pidFile),
+		KillTree: true,
+	}, exe, "-test.run=^TestHelperDetachedPipeHolder$")
+	if err != nil || res.Code != 0 || !strings.Contains(res.Stdout, "PARENT_DONE") {
+		t.Fatalf("got err=%v code=%d out=%q", err, res.Code, res.Out)
+	}
+	b, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("grandchild did not write pid: %v", err)
+	}
+	gpid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || gpid <= 0 {
+		t.Fatalf("invalid grandchild pid: %q", string(b))
+	}
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) && pidAlive(gpid) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if pidAlive(gpid) {
+		_ = syscall.Kill(-gpid, syscall.SIGKILL)
+		t.Fatalf("detached setsid grandchild %d survived KillTree step exit", gpid)
+	}
+}
+
+func TestCleanupOnSignalRemovesRegisteredTempDirs(t *testing.T) {
+	t.Cleanup(func() { shuttingDown.Store(false) })
+	dir, err := os.MkdirTemp("", "keel-junit-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	registerTempDir(dir)
+	cleanupOnSignal()
+	shuttingDown.Store(false)
+	if exists(dir) {
+		_ = os.RemoveAll(dir)
+		t.Fatalf("registered temp dir %s survived cleanupOnSignal", dir)
+	}
+}

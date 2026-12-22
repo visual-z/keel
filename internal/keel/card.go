@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 var (
@@ -48,6 +49,7 @@ type Item struct {
 }
 
 var confirmedRe = regexp.MustCompile(`\s*已确认[：:]\s*` + datePat)
+var confirmedValRe = regexp.MustCompile(`已确认[：:]\s*(` + datePat + `)`)
 var spaceRe = regexp.MustCompile(`\s+`)
 
 // FrozenText is what must not change after the freeze point. Author
@@ -188,7 +190,7 @@ func ParseCard(text, rel string) *Card {
 			}
 			if m := checkLine.FindStringSubmatch(line); m != nil && current != nil {
 				ch := Check{Kind: m[1], Arg: m[2], Line: n}
-				if cm := regexp.MustCompile(`已确认[：:]\s*(` + datePat + `)`).FindStringSubmatch(m[2]); cm != nil {
+				if cm := confirmedValRe.FindStringSubmatch(m[2]); cm != nil {
 					ch.Confirmed = cm[1]
 				}
 				current.Checks = append(current.Checks, ch)
@@ -318,7 +320,7 @@ func ReceiptCovers(results string, rule ReceiptRule) bool {
 	return true
 }
 
-var nameRe = map[string]*regexp.Regexp{}
+var nameRe sync.Map
 
 func LintCard(c *Card, rule ReceiptRule) []string {
 	requiredSteps := rule.Steps
@@ -343,10 +345,12 @@ func LintCard(c *Card, rule ReceiptRule) []string {
 		probs = append(probs, fmt.Sprintf("weight `%s` is not one of %s", weight, strings.Join(Weights, ", ")))
 	}
 	if contains(CardTypes, typ) {
-		re, ok := nameRe[typ]
-		if !ok {
+		var re *regexp.Regexp
+		if cached, ok := nameRe.Load(typ); ok {
+			re = cached.(*regexp.Regexp)
+		} else {
 			re = regexp.MustCompile(`^` + typ + `-[a-z0-9]+(?:[.-][a-z0-9]+)*\.md$`)
-			nameRe[typ] = re
+			nameRe.Store(typ, re)
 		}
 		if !re.MatchString(filepath.Base(c.Rel)) {
 			probs = append(probs, fmt.Sprintf("file name must be `%s-<kebab-slug>.md` (lowercase; dots allowed for versions, e.g. release-1.2.0)", typ))

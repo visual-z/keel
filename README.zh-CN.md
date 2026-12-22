@@ -77,6 +77,7 @@ git push                                           # 6. pre-push 同步关联证
 | `sync` | 与远端交换可共享的 `refs/keel/*` 证据（验证记录、保留 RED、故障来源，以及剥离了未跟踪文件的收尾记录）。只推送被推送的卡所引用的 ref，自动跳过远端已有的 ref，且按内容命名，队友间无需合并。 |
 | `status [--worktrees]` | 列出进行中卡片各自的交接说明（写在卡里，而非所有分支争抢的共享日志）以及其他 worktree 也在改的文件；`--worktrees` 列出所有 worktree 并标出已合并且干净的。 |
 | `worktree add\|clean` | `add <路径> [rev] [-b 分支] [--seed p1,p2 \| --no-seed]` 新建 worktree，并按需以写时复制（CoW）克隆 `[worktree] seed` 配置的路径（不支持时跳过，绝不退化为全量拷贝）。`clean [--apply] [--delete-branch]` 默认干跑列出已合并、干净、未加锁的 worktree；加 `--apply` 安全移除（不用 `--force`）。 |
+| `cache status\|clean` | 查看 `.keel/cache` 磁盘占用并清理过期或超预算条目（默认干跑，`--apply` 才删除）。`[cache]` 可配 `max_age_days`（默认 14 天）、`max_size_mb`（默认 10 GiB）与 `keep` 进行自动定时回收。 |
 | `lint`、`check-docs`、`check-boundaries` | 卡的结构与收尾证据；文档预算、链接、地图过期路径、决策编号唯一、注册表、词表；正则级架构边界。 |
 
 keel 认的是**测试的输出格式，而不是具体工具**：能用结构化输出（`go test -json`、JUnit XML）就不解析文本，只有在没有稳定结构化格式的地方（cargo、bun）才解析文本。完整手册见 [template/docs/KEEL.md](template/docs/KEEL.md)。
@@ -84,8 +85,8 @@ keel 认的是**测试的输出格式，而不是具体工具**：能用结构�
 ## Git Hooks 与执行保障
 
 - **Git Hooks（`keel hook`）**：`pre-commit` 针对已暂存的 index 运行快速检查（`lint`、`freeze-check`、`check-docs`、`check-boundaries`、`assert-guard`）；`pre-push` 自动同步关联证据 ref（从不阻断推送），并在推送主干时提醒清理已合并且干净的 worktree；`commit-msg` 检查 Conventional Commits。
-- **进程隔离与双重超时**：`gate` 和 `verify-red` 的每个子进程都在独立会话中运行（脱离 `/dev/tty`），中断 `keel` 时级联清理整个子进程组。每个步骤同时受总时长上限（`timeout_s`，默认 1800 秒）与无输出静默上限（`idle_timeout_s`，默认 600 秒）保护，死锁或卡死时自动终止；任一项显式设为 `0` 即不限。
-- **实时流式日志**：`gate` 输出实时流式写入 `.keel/logs/`（运行中可 `tail -f` 查看进度，超时或中断也会保留卡住前的最后输出），并自动清理旧日志。
+- **进程隔离、全树回收与超时**：`gate` 和 `verify-red` 的每个子进程都在独立会话（脱离 `/dev/tty`）中运行并带有运行令牌，步骤结束、超时或中断时不仅清理子进程组，也回收 `setsid`/`setpgid` 逃逸的孙进程与临时目录。步骤受总时长（`timeout_s`，默认 1800 秒）与无输出静默（`idle_timeout_s`，默认 600 秒）双重保护，`[sync] timeout_s`（默认 120 秒）防止远端卡死拖住 `git push`。
+- **流式日志、心跳与并发**：`gate` 实时流式写入 `.keel/logs/` 并在长耗时步骤中输出进度心跳，自动并发运行只读前置检查与连续的 `parallel = true` 步骤（回执顺序不变），同时自动回收旧日志与 `.keel/cache`。检测到 `huacnlee/cargo` 时自动跳过隔离 `[red].env` 中的 `CARGO_TARGET_DIR`，并提供 `KEEL_CACHE` / `{cache}` 给非 Cargo 缓存使用。
 
 ## 参照了哪些项目，各借鉴了什么
 

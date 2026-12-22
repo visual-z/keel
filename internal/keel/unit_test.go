@@ -793,3 +793,216 @@ func TestGateStepStreamsLogLiveBeforeProcessExits(t *testing.T) {
 		t.Fatalf("gate step could not observe its own live log on disk while running: %v\n%s", err, out.String())
 	}
 }
+
+func TestFilterUnpushedRefsRespectsCustomRefPrefixes(t *testing.T) {
+	remote := t.TempDir()
+	local := t.TempDir()
+	env := append(os.Environ(), "GIT_AUTHOR_NAME=fixture", "GIT_AUTHOR_EMAIL=f@example.invalid",
+		"GIT_COMMITTER_NAME=fixture", "GIT_COMMITTER_EMAIL=f@example.invalid", "GIT_CONFIG_NOSYSTEM=1")
+	mustGit := func(dir string, args ...string) string {
+		t.Helper()
+		out, msg, ok := GitIn(dir, "", env, args...)
+		if !ok {
+			t.Fatalf("git %v in %s failed: %s", args, dir, msg)
+		}
+		return out
+	}
+	mustGit(remote, "init", "--bare", "-q")
+	mustGit(local, "init", "-q", "-b", "main")
+	os.WriteFile(filepath.Join(local, "a.txt"), []byte("1\n"), 0o644)
+	mustGit(local, "add", "a.txt")
+	mustGit(local, "commit", "-q", "-m", "chore: init")
+	sha1 := mustGit(local, "rev-parse", "HEAD")
+	os.WriteFile(filepath.Join(local, "a.txt"), []byte("2\n"), 0o644)
+	mustGit(local, "add", "a.txt")
+	mustGit(local, "commit", "-q", "-m", "chore: second")
+	sha2 := mustGit(local, "rev-parse", "HEAD")
+	mustGit(local, "remote", "add", "origin", remote)
+
+	ref1 := "refs/xeno/red/" + sha1
+	ref2 := "refs/xeno/red/" + sha2
+	mustGit(local, "update-ref", ref1, sha1)
+	mustGit(local, "update-ref", ref2, sha2)
+	mustGit(local, "push", "-q", "origin", ref1+":"+ref1)
+
+	prefixes := []string{closedRefPrefix, verifiedRefPrefix, faultRefPrefix, "refs/xeno/red/"}
+	got := filterUnpushedRefs(local, "origin", prefixes, []string{ref1, ref2}, 10*time.Second)
+	if !reflect.DeepEqual(got, []string{ref2}) {
+		t.Fatalf("filterUnpushedRefs must skip already-pushed custom-prefix ref1 and keep ref2, got %v", got)
+	}
+}
+
+func TestCargoIgnoresTargetDirOmitsRedEnvAndExportsKeelCache(t *testing.T) {
+	root := t.TempDir()
+	red := RedConfig{Env: map[string]string{
+		"CARGO_TARGET_DIR": "{cache}/cargo-target",
+		"CUSTOM_CACHE":     "{cache}/custom",
+	}}
+	envMap := func(kvs []string) map[string]string {
+		m := map[string]string{}
+		for _, kv := range kvs {
+			if k, v, ok := strings.Cut(kv, "="); ok {
+				m[k] = v
+			}
+		}
+		return m
+	}
+
+	t.Setenv("CARGO_TARGET_DIR", "")
+	t.Setenv("KEEL_CARGO_TARGET_DIR", "omit")
+	omitted := envMap(TestEnv(root, red, true, ""))
+	if omitted["CARGO_TARGET_DIR"] != "" {
+		t.Fatalf("expected CARGO_TARGET_DIR omitted under huacnlee/cargo, got %q", omitted["CARGO_TARGET_DIR"])
+	}
+	if omitted["CUSTOM_CACHE"] != filepath.Join(root, ".keel", "cache", "custom") {
+		t.Fatalf("non-cargo cache env must remain set, got %q", omitted["CUSTOM_CACHE"])
+	}
+	if omitted["KEEL_CACHE"] != filepath.Join(root, ".keel", "cache") {
+		t.Fatalf("KEEL_CACHE must be exported, got %q", omitted["KEEL_CACHE"])
+	}
+
+	t.Setenv("KEEL_CARGO_TARGET_DIR", "keep")
+	kept := envMap(TestEnv(root, red, true, ""))
+	if kept["CARGO_TARGET_DIR"] != filepath.Join(root, ".keel", "cache", "cargo-target") {
+		t.Fatalf("expected CARGO_TARGET_DIR kept under stock cargo, got %q", kept["CARGO_TARGET_DIR"])
+	}
+}
+
+func TestCachePlanEvictsByAgeAndSizeRespectingKeepAndActiveGrace(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	mb := int64(1024 * 1024)
+	entries := []cacheEntry{
+		{name: "bin", size: 200 * mb, newest: now.Add(-60 * 24 * time.Hour), kept: true},
+		{name: "active", size: 500 * mb, newest: now.Add(-2 * time.Minute)},
+		{name: "ancient", size: 300 * mb, newest: now.Add(-20 * 24 * time.Hour)},
+		{name: "older-big", size: 600 * mb, newest: now.Add(-3 * 24 * time.Hour)},
+		{name: "newer-small", size: 100 * mb, newest: now.Add(-1 * time.Hour)},
+	}
+	// Total without ancient = 1400 MB; cap at 1000 MB -> older-big evicted, bin/active/newer-small kept.
+	plan := planCachePrune(entries, 14, 1000, now, now.Add(-10*time.Minute), false)
+	var removed []string
+	for _, e := range plan.remove {
+		removed = append(removed, e.name)
+	}
+	if !reflect.DeepEqual(removed, []string{"ancient", "older-big"}) {
+		t.Fatalf("unexpected eviction plan: removed=%v reasons=%v", removed, plan.reasons)
+	}
+	if plan.freed != 900*mb {
+		t.Fatalf("freed=%d want %d", plan.freed, 900*mb)
+	}
+}
+
+func TestGateParallelWaveRunsConcurrentlyAndPreservesReceiptOrder(t *testing.T) {
+	dir := t.TempDir()
+	env := append(os.Environ(), "GIT_AUTHOR_NAME=fixture", "GIT_AUTHOR_EMAIL=f@example.invalid",
+		"GIT_COMMITTER_NAME=fixture", "GIT_COMMITTER_EMAIL=f@example.invalid", "GIT_CONFIG_NOSYSTEM=1")
+	if _, msg, ok := GitIn(dir, "", env, "init", "-q", "-b", "main"); !ok {
+		t.Fatalf("git init: %s", msg)
+	}
+	// Deterministic rendezvous barrier: each parallel step creates its marker
+	// and waits for its sibling's marker. Concurrent execution finishes in
+	// milliseconds; sequential execution times out and fails cleanly.
+	rendezvous := func(mine, peer string) string {
+		return fmt.Sprintf("touch %q; for n in $(seq 1 40); do [ -f %q ] && exit 0; sleep 0.025; done; exit 1", mine, peer)
+	}
+	cfg := &Config{
+		Gate: GateSection{
+			Step: []GateStep{
+				{Name: "p1", Cmd: []string{"sh", "-c", rendezvous("p1.ready", "p2.ready")}, Parallel: true},
+				{Name: "p2", Cmd: []string{"sh", "-c", rendezvous("p2.ready", "p1.ready")}, Parallel: true},
+				{Name: "seq", Cmd: []string{"true"}},
+			},
+		},
+	}
+	cfg.applyDefaults()
+	var out bytes.Buffer
+	if err := Gate(dir, cfg, gateOpts{}, &out); err != nil {
+		t.Fatalf("parallel gate failed (steps did not overlap): %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "p1=0 p2=0 seq=0") {
+		t.Fatalf("receipt must preserve configured step order:\n%s", out.String())
+	}
+}
+
+func TestGateHeartbeatReportsProgressForSlowSteps(t *testing.T) {
+	oldHB := gateHeartbeatInterval
+	gateHeartbeatInterval = 70 * time.Millisecond
+	t.Cleanup(func() { gateHeartbeatInterval = oldHB })
+
+	dir := t.TempDir()
+	env := append(os.Environ(), "GIT_AUTHOR_NAME=fixture", "GIT_AUTHOR_EMAIL=f@example.invalid",
+		"GIT_COMMITTER_NAME=fixture", "GIT_COMMITTER_EMAIL=f@example.invalid", "GIT_CONFIG_NOSYSTEM=1")
+	if _, msg, ok := GitIn(dir, "", env, "init", "-q", "-b", "main"); !ok {
+		t.Fatalf("git init: %s", msg)
+	}
+	cfg := &Config{
+		Gate: GateSection{
+			Step: []GateStep{
+				{Name: "slow", Cmd: []string{"sh", "-c", "echo compiling crate-alpha; sleep 0.22"}},
+			},
+		},
+	}
+	cfg.applyDefaults()
+	var out bytes.Buffer
+	if err := Gate(dir, cfg, gateOpts{}, &out); err != nil {
+		t.Fatalf("gate failed: %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "... slow") || !strings.Contains(out.String(), "compiling crate-alpha") {
+		t.Fatalf("expected heartbeat with last line in gate output:\n%s", out.String())
+	}
+}
+
+func TestCommitResolverAndRefSnapshotMatchSingleQueries(t *testing.T) {
+	dir := t.TempDir()
+	env := append(os.Environ(), "GIT_AUTHOR_NAME=fixture", "GIT_AUTHOR_EMAIL=f@example.invalid",
+		"GIT_COMMITTER_NAME=fixture", "GIT_COMMITTER_EMAIL=f@example.invalid", "GIT_CONFIG_NOSYSTEM=1")
+	mustGit := func(args ...string) string {
+		t.Helper()
+		out, msg, ok := GitIn(dir, "", env, args...)
+		if !ok {
+			t.Fatalf("git %v: %s", args, msg)
+		}
+		return out
+	}
+	mustGit("init", "-q", "-b", "main")
+	os.WriteFile(filepath.Join(dir, "f.txt"), []byte("a\n"), 0o644)
+	mustGit("add", "f.txt")
+	mustGit("commit", "-q", "-m", "chore: c1")
+	c1 := mustGit("rev-parse", "HEAD")
+	os.WriteFile(filepath.Join(dir, "f.txt"), []byte("b\n"), 0o644)
+	mustGit("add", "f.txt")
+	mustGit("commit", "-q", "-m", "chore: c2")
+	c2 := mustGit("rev-parse", "HEAD")
+	c3 := strings.Repeat("a", 40)
+
+	mustGit("update-ref", "refs/keel/red/"+c1, c1)
+	mustGit("update-ref", "refs/keel/red/"+c2, c1) // conflict: wrong target
+	mustGit("symbolic-ref", "refs/keel/red/"+c3, "refs/heads/nonexistent")
+
+	res := newCommitResolver(dir)
+	defer res.Close()
+	if got, ok := res.Resolve(c1[:10]); !ok || got != c1 {
+		t.Fatalf("Resolve(c1[:10]) = %q %v, want %q true", got, ok, c1)
+	}
+	if _, ok := res.Resolve(c3[:10]); ok {
+		t.Fatal("missing commit must not resolve")
+	}
+	if _, ok := res.Resolve("main"); ok {
+		t.Fatal("branch name must not resolve")
+	}
+
+	snap := newRefSnapshot(dir, "refs/keel/red/")
+	if snap.StateOf(c1) != RefRetained {
+		t.Fatalf("c1 state = %v, want RefRetained", snap.StateOf(c1))
+	}
+	if snap.StateOf(c2) != RefConflict {
+		t.Fatalf("c2 state = %v, want RefConflict", snap.StateOf(c2))
+	}
+	if snap.StateOf(c3) != RefConflict {
+		t.Fatalf("dangling symref c3 state = %v, want RefConflict", snap.StateOf(c3))
+	}
+	missingSHA := strings.Repeat("b", 40)
+	if snap.StateOf(missingSHA) != RefMissing {
+		t.Fatalf("missingSHA state = %v, want RefMissing", snap.StateOf(missingSHA))
+	}
+}

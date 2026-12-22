@@ -187,6 +187,7 @@ func VerifyRed(root string, cfg *Config, cardPath string, o verifyOpts, w io.Wri
 	if err := WriteVerification(root, card); err != nil {
 		return err
 	}
+	autoPruneCache(root, cfg, w)
 	fmt.Fprintf(w, "ok      %d RED claim(s), %d injected fault(s) verified\n", len(card.Reds), len(card.Injects))
 	return nil
 }
@@ -229,6 +230,8 @@ func AuditRed(root string, cfg *Config, retain, asJSON bool, w io.Writer) error 
 			}
 		}
 	}
+	res := newCommitResolver(root)
+	defer res.Close()
 	for _, path := range AllCardPaths(root, cfg) {
 		card, err := LoadCard(root, path)
 		if err != nil {
@@ -243,7 +246,7 @@ func AuditRed(root string, cfg *Config, retain, asJSON bool, w io.Writer) error 
 		}
 		for _, c := range card.Reds {
 			rep.Claims++
-			sha, ok := ResolveCommit(root, c.Revision)
+			sha, ok := res.Resolve(c.Revision)
 			if !ok {
 				rep.MissingClaims++
 				rep.Problems = append(rep.Problems, fmt.Sprintf("%s:%d: commit %s is missing", card.Rel, c.Line, c.Revision))
@@ -258,22 +261,31 @@ func AuditRed(root string, cfg *Config, retain, asJSON bool, w io.Writer) error 
 	}
 	sort.Strings(sorted)
 	rep.Commits = len(sorted)
+	snap := newRefSnapshot(root, prefix)
 	for _, s := range sorted {
-		if RefStateOf(root, prefix, s) == RefConflict {
+		if snap.StateOf(s) == RefConflict {
 			rep.Conflicts = append(rep.Conflicts, s)
 			rep.Problems = append(rep.Problems, fmt.Sprintf("%s%s conflicts (exists elsewhere or is symbolic)", prefix, s))
 		}
 	}
 	clean := rep.InvalidCards == 0 && rep.MissingClaims == 0 && len(rep.Conflicts) == 0
 	if retain && clean {
+		retainedAny := false
 		for _, s := range sorted {
+			if snap.StateOf(s) == RefRetained {
+				continue
+			}
 			if err := Retain(root, prefix, s); err != nil {
 				return err
 			}
+			retainedAny = true
+		}
+		if retainedAny {
+			snap = newRefSnapshot(root, prefix)
 		}
 	}
 	for _, s := range sorted {
-		switch RefStateOf(root, prefix, s) {
+		switch snap.StateOf(s) {
 		case RefRetained:
 			rep.Retained++
 		case RefMissing:

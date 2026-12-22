@@ -76,6 +76,7 @@ git push                                  # 6. pre-push syncs referenced evidenc
 | `sync` | Exchanges shareable `refs/keel/*` evidence (verifications, retained REDs, fault origins, closing records stripped of untracked files) with a remote. Pushes only refs referenced by pushed cards, skips refs the remote already has, and names refs by content so teammates never merge them. |
 | `status [--worktrees]` | Shows active cards' handoff notes (stored in each card, not a shared log) and files also modified in other worktrees; `--worktrees` lists every worktree with merged/clean ones marked. |
 | `worktree add\|clean` | `add <path> [rev] [-b B] [--seed p1,p2 \| --no-seed]` creates a worktree and optionally CoW-clones configured `[worktree] seed` paths (never falling back to a full copy). `clean [--apply] [--delete-branch]` dry-runs merged, clean, unlocked worktrees by default; `--apply` removes them safely without `--force`. |
+| `cache status\|clean` | Inspects `.keel/cache` disk usage and prunes stale or over-budget entries (dry-run by default; `--apply` removes them). `[cache]` sets `max_age_days` (default 14), `max_size_mb` (default 10 GiB), and `keep` for automatic hourly GC. |
 | `lint`, `check-docs`, `check-boundaries` | Card structure and closing evidence; doc budgets, links, stale map paths, unique decision IDs, registries, glossary; regex architecture boundaries. |
 
 keel reads test results from **output formats, not tools**. It prefers structured output (`go test -json`, JUnit XML) and parses text only where no stable structured format exists (cargo, bun). Full manual: [template/docs/KEEL.md](template/docs/KEEL.md) (in Chinese, like the rest of the process docs).
@@ -83,8 +84,8 @@ keel reads test results from **output formats, not tools**. It prefers structure
 ## Hooks and execution safety
 
 - **Git hooks (`keel hook`)**: `pre-commit` runs fast checks (`lint`, `freeze-check`, `check-docs`, `check-boundaries`, `assert-guard`) against the staged index; `pre-push` pushes referenced evidence refs (never blocking the push) and reminds you when merged, clean worktrees can be cleaned on trunk pushes; `commit-msg` checks Conventional Commits.
-- **Process isolation & timeouts**: Every `gate` and `verify-red` child runs in its own session (detached from `/dev/tty`), and interrupting `keel` cascades cleanup to the whole process group. Steps enforce both a wall-clock limit (`timeout_s`, default 1800s) and an idle-stall limit (`idle_timeout_s`, default 600s) to kill deadlocked runs; set either to `0` to disable.
-- **Live streaming logs**: `gate` streams each step's output live to `.keel/logs/` (so you can `tail -f` while running and inspect output before a stall or abort) and prunes old logs automatically.
+- **Process isolation, tree cleanup & timeouts**: Every `gate` and `verify-red` child runs in its own session (detached from `/dev/tty`) tagged with a per-run token; step exit, timeouts, and signals sweep both the child process group and any `setsid`/`setpgid` escaped descendants, plus temp directories. Steps enforce wall-clock (`timeout_s`, default 1800s) and idle-stall (`idle_timeout_s`, default 600s) limits, while `[sync] timeout_s` (default 120s) keeps stalled remotes from hanging `git push`.
+- **Live streaming logs, heartbeats & parallelism**: `gate` streams output live to `.keel/logs/`, emits periodic progress heartbeats during long steps, runs read-only preflight checks and consecutive `parallel = true` steps concurrently while preserving receipt order, and prunes old logs and `.keel/cache` automatically. Under `huacnlee/cargo`, keel auto-omits `CARGO_TARGET_DIR` from isolated `[red].env` and exposes `KEEL_CACHE` / `{cache}` for non-Cargo caches.
 
 ## Prior art and what was taken from it
 

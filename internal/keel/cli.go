@@ -63,6 +63,9 @@ usage: keel [--root DIR] <command> [args]
                                create a worktree, optionally CoW-cloning configured paths
   worktree clean [--apply] [--delete-branch]
                                list merged, clean worktrees; --apply removes them
+  cache status                 show .keel/cache disk usage and retention policy
+  cache clean [--apply] [--all] [--max-age D] [--max-size MB]
+                               list stale/over-budget cache entries; --apply removes them
   lint [card…]                 card structure, bound checks, finished-card evidence
   freeze-check [card…]         done-definitions unchanged since the freeze point
   verify-red <card> [--at REV] [--repeat N] [--no-green]
@@ -283,6 +286,36 @@ func dispatch(root, cmd string, args []string, stdout, stderr io.Writer) error {
 			return WorktreeClean(root, cfg, *apply, *delBranch, stdout)
 		}
 		return usagef("unknown worktree subcommand %q; usage: keel worktree add|clean …", args[0])
+	case "cache":
+		if len(args) == 0 {
+			return usagef("usage: keel cache status|clean …")
+		}
+		switch args[0] {
+		case "status":
+			cfs := newFlags("cache status", stderr)
+			if _, err := parse(cfs, args[1:]); err != nil {
+				return err
+			}
+			return CacheStatus(root, cfg, stdout)
+		case "clean":
+			cfs := newFlags("cache clean", stderr)
+			apply := cfs.Bool("apply", false, "remove stale or over-budget entries in .keel/cache")
+			all := cfs.Bool("all", false, "remove every entry in .keel/cache (ignores keep and budgets)")
+			maxAge := cfs.Int("max-age", -1, "override [cache] max_age_days (0 = unlimited)")
+			maxSize := cfs.Int("max-size", -1, "override [cache] max_size_mb (0 = unlimited)")
+			if _, err := parse(cfs, args[1:]); err != nil {
+				return err
+			}
+			return CacheClean(root, cfg, cacheCleanOpts{
+				apply:      *apply,
+				all:        *all,
+				maxAgeDays: *maxAge,
+				maxSizeMB:  *maxSize,
+				hasMaxAge:  *maxAge >= 0,
+				hasMaxSize: *maxSize >= 0,
+			}, stdout)
+		}
+		return usagef("unknown cache subcommand %q; usage: keel cache status|clean …", args[0])
 	case "lint":
 		pos, err := parse(fs, args)
 		if err != nil {
@@ -432,16 +465,23 @@ func dispatch(root, cmd string, args []string, stdout, stderr io.Writer) error {
 // isolated session supervised by keel's signal handler.
 func RunStreaming(root string, cmd []string, w io.Writer) (int, error) {
 	installSignalCleanup()
+	token := nextRunToken()
 	c := exec.Command(cmd[0], cmd[1:]...)
 	c.Dir, c.Stdout, c.Stderr = root, w, w
+	c.Env = withEnvOverride(os.Environ(), runTokenEnv, token)
 	configureChildProc(c)
 	c.WaitDelay = procWaitDelay
 	if err := c.Start(); err != nil {
 		return -1, err
 	}
-	registerChild(c.Process.Pid)
-	defer unregisterChild(c.Process.Pid)
+	pid := c.Process.Pid
+	registerChildToken(pid, token)
+	defer unregisterChild(pid)
 	err := c.Wait()
+	if childGroupAlive(pid) {
+		terminateChildGroup(pid, procKillGrace)
+	}
+	terminateTaggedProcs(token, procKillGrace)
 	if c.ProcessState != nil {
 		return c.ProcessState.ExitCode(), nil
 	}

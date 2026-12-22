@@ -36,6 +36,7 @@ go install github.com/visual-z/keel/cmd/keel@v1.5.0      # 有 Go 工具链时
 | `status [--all] [--worktrees]` | 按状态列出卡；进行中（doing、blocked）的卡显示其 `## 交接` 的前三行；有别的 worktree 改到同样的文件或有已合并且干净的 worktree 时各给一行提示。`--worktrees` 列出每个 worktree：领先/落后主干、未提交的路径数、它改动的进行中的卡，并标出已合并且干净、可以删掉的（只列出，从不删除） | — |
 | `worktree add <路径> [rev] [-b 分支] [--seed p1,p2 \| --no-seed]` | 新建 worktree，并按需对 `[worktree] seed`（或 `--seed`）指定的相对路径做写时复制克隆（macOS APFS / Linux reflink；不支持时跳过，绝不退化为全量拷贝） | 路径逃逸仓库根，或 `git worktree add` 失败 |
 | `worktree clean [--apply] [--delete-branch]` | 默认只做干跑，列出已合并且干净、未加锁的辅助 worktree 与失效记录并给出建议；加 `--apply` 才执行 `git worktree remove`（不用 `--force`）与 `git worktree prune`，`--delete-branch` 顺带用 `git branch -d` 删除已合并分支 | 某个待删 worktree 无法安全移除 |
+| `cache status` / `cache clean [--apply] [--all] [--max-age D] [--max-size MB]` | 查看 `.keel/cache` 占用与保留策略；`clean` 默认干跑列出过期或超预算条目，加 `--apply` 删除并释放空间（遵循 `[cache] keep`，`--all` 清空全部） | 某个缓存条目无法删除 |
 | `lint [卡…]` | 卡的结构：front matter、必需的节、每条 `D<n>` 都绑定了检查、状态与证据一致 | 卡的格式不合格，或者声称完成但缺少证据 |
 | `freeze-check [卡…]` | 拿当前完成定义和开卡提交（冻结点）比较；存量清单只减不增 | 完成定义被悄悄改动或删除 |
 | `verify-red <卡> [--at REV] [--repeat N] [--no-green]` | 在临时 worktree 里重跑每条 `RED:` 和每个 `keel-inject`，必须红；再在工作树里重跑，必须绿。全部通过才在 `refs/keel/verified/` 下留一条验证记录 | 测试不在测它声称的东西 |
@@ -153,14 +154,21 @@ exact_tree = false            # true：分支 rebase 后也要求收尾的树恰
 [sync]
 remote = "origin"             # sync、ci 与 pre-push 交换证据的远端
 auto = true                   # false：pre-push 不推证据，只用 keel sync
+timeout_s = 120               # 单次远端 fetch/ls-remote/push 上限（默认 120 秒；显式写 0 = 不限），避免远端卡死拖住 git push
 
-[[gate.step]]                 # 按顺序执行；第一条失败即停。每个子进程都在独立会话（脱离 /dev/tty）中运行，日志实时流式写入 .keel/logs/
+[cache]
+max_age_days = 14             # .keel/cache 自动清理过期天数（默认 14 天；显式写 0 = 不限）
+max_size_mb = 10240           # .keel/cache 自动清理容量上限（默认 10 GiB；显式写 0 = 不限），按最久未改优先淘汰
+keep = []                     # 自动清理时保留的顶层目录名（例如 ["bin"]）
+
+[[gate.step]]                 # 按顺序执行；前置快速检查（docs/cards/freeze/boundaries）并发运行，连续标记 parallel = true 的步骤同波并发执行，回执仍按配置顺序。每个子进程都在独立会话（脱离 /dev/tty）中运行，日志实时流式写入 .keel/logs/，长时间运行定期输出心跳，结束/超时/中断时清理整个子进程树（含 setsid 逃逸子进程）
 name = "test"
 cmd = ["cargo", "test", "--locked"]
 runner = "cargo"              # 可选：解析计数；选中 0 个测试就判失败
 cwd = "."                     # 可选：相对仓库根的运行目录
 timeout_s = 1800              # 可选：覆盖 [gate] timeout_s；显式写 0 = 不限
 idle_timeout_s = 600          # 可选：覆盖 [gate] idle_timeout_s；显式写 0 = 不限
+parallel = false              # 可选：true 时与相邻的 parallel = true 步骤同波并发执行；false 作为顺序屏障
 retries = 0                   # 可选：全量里失败的测试单独重跑几次；每次都过才算偶发（见下）
 max_flaky = 3                 # 可选：失败多于这个数就不重跑，直接判失败
 profile = ""                  # 可选：单独重跑用哪个 [red.profile]
@@ -240,6 +248,7 @@ command = ["cargo", "mutants", "--in-diff", "{diff}"]   # {diff} 为本分支 di
 | `{filter}` | 声明里的过滤串，作为一个参数 |
 | `{args}` | 过滤串按 shell 规则拆成多个参数（`-p server --test ssh_agent live_policy::`） |
 | `{junit}` | 本次运行要写的 JUnit 报告路径（也可用在 `env` 的值里） |
+| `{cache}` | 本仓库的 `.keel/cache` 目录路径（同时始终导出为环境变量 `KEEL_CACHE`，供非 Cargo 脚本存放缓存；当检测到 `huacnlee/cargo` 时，keel 会自动跳过 `[red].env` 中的 `CARGO_TARGET_DIR` 以免告警或路径错位，可用 `KEEL_CARGO_TARGET_DIR=keep\|omit` 覆盖） |
 | `{existing:a,b}` | 列出的路径中，在运行目录里存在的那些（老快照里可能还没有某个测试目录） |
 
 ## 团队与多 worktree
